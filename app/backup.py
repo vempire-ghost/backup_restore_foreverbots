@@ -46,6 +46,19 @@ def backup_folders(folder: Path, prefix: str) -> Iterator[Path]:
             yield path
 
 
+def copy_local_config(root: Path, backup_folder: Path, log: Log) -> None:
+    relative_path = Path("server") / "worldserver.conf.d" / "zz-9-local.conf"
+    source = root / relative_path
+    if not source.is_file():
+        log(f"Aviso: configuração local não encontrada: {source}. Continuando com o backup das bases.")
+        return
+
+    target = backup_folder / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+    log(f"Configuração local copiada para {target}.")
+
+
 def run_backup(config: Config, log: Log) -> None:
     log("Validando a pasta ForeverBots e o destino…")
     root = path_from_setting(config.forever_root, "ForeverBots")
@@ -59,8 +72,10 @@ def run_backup(config: Config, log: Log) -> None:
 
     log("Executando o backup das bases auth, characters e playerbot pelo pack…")
     run_pack_script(root, script, log)
-    if not local.is_dir():
-        raise FileNotFoundError(f"Pasta de backups locais não encontrada após executar o pack: {local}")
+    folders = sorted(backup_folders(local, "pre-manual-"), key=lambda path: path.name.casefold(), reverse=True)
+    if not folders:
+        raise FileNotFoundError(f"Nenhuma pasta pre-manual-* encontrada em {local} após executar o backup do pack.")
+    copy_local_config(root, folders[0], log)
 
     log(f"Copiando backups para {dest}…")
     code = run_command(["robocopy.exe", str(local), str(dest), "/E", "/Z", "/R:3", "/W:5"], root, log)

@@ -98,8 +98,9 @@ class BackupApp(ctk.CTk):
         tab.grid_columnconfigure(0, weight=1)
         summary = ctk.CTkLabel(
             tab, text="1. Gerar os dumps de auth, characters e playerbot com o script do pack.\n"
-                      "2. Copiar a pasta de backups para o destino com Robocopy.\n"
-                      "3. Manter no destino as N pastas pre-manual-* mais novas por nome.",
+                      "2. Salvar a configuração local zz-9-local.conf, se existir.\n"
+                      "3. Copiar a pasta de backups para o destino com Robocopy.\n"
+                      "4. Manter no destino as N pastas pre-manual-* mais novas por nome.",
             justify="left", anchor="w",
         )
         summary.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 8))
@@ -227,7 +228,9 @@ class BackupApp(ctk.CTk):
             "Confirmar restauração",
             f"Restaurar {entry.name} ({entry.origin})?\n\n"
             "Isso substituirá as contas, os personagens e os bots atuais. "
-            "O pack também pode restaurar arquivos do servidor e configurações.",
+            "O pack também pode restaurar arquivos do servidor e configurações. "
+            "Se o backup incluir zz-9-local.conf, as configurações locais do worldserver "
+            "serão restauradas depois das bases.",
             parent=self, icon="warning", default="no",
         ):
             return
