@@ -1,0 +1,75 @@
+import shutil
+import stat
+from collections.abc import Iterator
+from pathlib import Path
+
+from .config import Config
+from .process import Log, run_command, run_pack_script
+
+
+def require_script(root: Path, name: str) -> Path:
+    script = root / "repack" / name
+    if not script.is_file():
+        raise ValueError(f"Script do pack não encontrado: {script}")
+    return script
+
+
+def path_from_setting(value: str, label: str) -> Path:
+    if not value.strip():
+        raise ValueError(f"Selecione a pasta {label}.")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError(f"Informe um caminho absoluto para a pasta {label}.")
+    return path.resolve()
+
+
+def validate_separate_folders(local: Path, dest: Path) -> None:
+    local, dest = local.resolve(), dest.resolve()
+    if local.is_relative_to(dest) or dest.is_relative_to(local):
+        raise ValueError("O destino e a pasta de backups do pack devem ser separados, sem sobreposição.")
+
+
+def is_backup_folder(path: Path) -> bool:
+    # Não tratar links simbólicos nem junções como backups; placeholders do OneDrive são permitidos.
+    info = path.lstat()
+    return (stat.S_ISDIR(info.st_mode)
+            and getattr(info, "st_reparse_tag", 0) != stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
+def backup_folders(folder: Path, prefix: str) -> Iterator[Path]:
+    try:
+        entries = list(folder.iterdir())
+    except FileNotFoundError:
+        return
+    for path in entries:
+        if path.name.casefold().startswith(prefix) and is_backup_folder(path):
+            yield path
+
+
+def run_backup(config: Config, log: Log) -> None:
+    log("Validando a pasta ForeverBots e o destino…")
+    root = path_from_setting(config.forever_root, "ForeverBots")
+    script = require_script(root, "Backup-Now.ps1")
+    if not (root / "mysql" / "bin" / "mysqldump.exe").is_file():
+        log("Aviso: mysql\\bin\\mysqldump.exe não encontrado. O pack verificará o MySQL.")
+    local = root / "backups"
+    dest = path_from_setting(config.backup_dest, "de destino")
+    validate_separate_folders(local, dest)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    log("Executando o backup das bases auth, characters e playerbot pelo pack…")
+    run_pack_script(root, script, log)
+    if not local.is_dir():
+        raise FileNotFoundError(f"Pasta de backups locais não encontrada após executar o pack: {local}")
+
+    log(f"Copiando backups para {dest}…")
+    code = run_command(["robocopy.exe", str(local), str(dest), "/E", "/Z", "/R:3", "/W:5"], root, log)
+    if code >= 8 or code < 0:
+        raise RuntimeError(f"Robocopy falhou (código {code}). A retenção não foi executada.")
+    log(f"Cópia concluída (Robocopy: {code}).")
+
+    log(f"Retenção no destino: manter até {config.keep_count} pastas pre-manual-* por nome.")
+    folders = sorted(backup_folders(dest, "pre-manual-"), key=lambda path: path.name.casefold(), reverse=True)
+    for folder in folders[config.keep_count:]:
+        log(f"Removendo do destino: {folder.name}")
+        shutil.rmtree(folder)

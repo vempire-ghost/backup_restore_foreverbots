@@ -1,0 +1,295 @@
+from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
+from tkinter import StringVar, filedialog, messagebox, ttk
+
+import customtkinter as ctk
+
+from .backup import path_from_setting, require_script, run_backup
+from .config import Config, default_config, load_config, save_config
+from .process import Log
+from .restore import BackupEntry, run_restore, scan_backups
+
+
+class BackupApp(ctk.CTk):
+    def __init__(self) -> None:
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+        super().__init__()
+        self.title("ForeverBots Backup")
+        self.geometry("850x715")
+        self.minsize(710, 650)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        self.events: Queue = Queue()
+        self.busy = False
+        self.entries: dict[str, BackupEntry] = {}
+        self.controls: list = []
+
+        load_error = None
+        try:
+            self.config = load_config()
+        except (OSError, ValueError) as exc:
+            load_error = str(exc)
+            self.config = default_config()
+
+        self.root_var = StringVar(value=self.config.forever_root)
+        self.dest_var = StringVar(value=self.config.backup_dest)
+        self.keep_var = StringVar(value=str(self.config.keep_count))
+        self.status_var = StringVar(value="Pronto.")
+        self._build()
+        self._validate_root()
+        if load_error is not None:
+            self._log(f"Não foi possível ler config.json; usando valores padrão: {load_error}")
+        self.after(50, self._drain_events)
+        if self.config.forever_root or self.config.backup_dest:
+            self._refresh()
+
+    def _build(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=2)
+        self.grid_rowconfigure(2, weight=1)
+
+        header = ctk.CTkFrame(self)
+        header.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 6))
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(header, text="ForeverBots Backup", font=ctk.CTkFont(size=24, weight="bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 5))
+        self._path_row(header, 1, "Pasta ForeverBots", self.root_var)
+        self._path_row(header, 2, "Destino (OneDrive)", self.dest_var)
+        self.validation = ctk.CTkLabel(header, text="", anchor="w", justify="left", wraplength=500)
+        self.validation.grid(row=3, column=0, columnspan=2, sticky="ew", padx=14, pady=(2, 8))
+        self._button(header, "Salvar", lambda: self._apply_settings(announce=True), width=105).grid(
+            row=3, column=2, sticky="e", padx=(0, 14), pady=(2, 8))
+
+        tabs = ctk.CTkTabview(self)
+        tabs.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 7))
+        self._build_backup_tab(tabs.add("Backup"))
+        self._build_restore_tab(tabs.add("Restore"))
+
+        log_frame = ctk.CTkFrame(self)
+        log_frame.grid(row=2, column=0, sticky="nsew", padx=18, pady=(0, 16))
+        log_frame.grid_columnconfigure(0, weight=1)
+        log_frame.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(log_frame, text="Log de atividades", font=ctk.CTkFont(weight="bold")).grid(
+            row=0, column=0, sticky="w", padx=12, pady=(5, 0))
+        self.log_box = ctk.CTkTextbox(log_frame, height=100, wrap="word", state="disabled")
+        self.log_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 2))
+        ctk.CTkLabel(log_frame, textvariable=self.status_var, anchor="w").grid(
+            row=2, column=0, sticky="ew", padx=12, pady=(0, 4))
+
+    def _button(self, parent, text: str, command: Callable, **kwargs) -> ctk.CTkButton:
+        button = ctk.CTkButton(parent, text=text, command=command, **kwargs)
+        self.controls.append(button)
+        return button
+
+    def _path_row(self, parent, row: int, label: str, variable: StringVar) -> None:
+        ctk.CTkLabel(parent, text=label).grid(row=row, column=0, sticky="w", padx=14, pady=3)
+        entry = ctk.CTkEntry(parent, textvariable=variable)
+        entry.grid(row=row, column=1, sticky="ew", padx=(0, 8), pady=3)
+        entry.bind("<Return>", lambda _: self._apply_settings(announce=True))
+        self.controls.append(entry)
+        button = self._button(parent, "Procurar…", lambda: self._browse(variable, label), width=105)
+        button.grid(row=row, column=2, padx=(0, 14), pady=3)
+
+    def _build_backup_tab(self, tab) -> None:
+        tab.grid_columnconfigure(0, weight=1)
+        summary = ctk.CTkLabel(
+            tab, text="1. Gerar os dumps de auth, characters e playerbot com o script do pack.\n"
+                      "2. Copiar a pasta de backups para o destino com Robocopy.\n"
+                      "3. Manter no destino as N pastas pre-manual-* mais novas por nome.",
+            justify="left", anchor="w",
+        )
+        summary.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 8))
+
+        retention = ctk.CTkFrame(tab, fg_color="transparent")
+        retention.grid(row=1, column=0, sticky="w", padx=14, pady=4)
+        ctk.CTkLabel(retention, text="Backups manuais no destino:").pack(side="left", padx=(0, 8))
+        keep_entry = ctk.CTkEntry(retention, width=64, textvariable=self.keep_var)
+        keep_entry.pack(side="left")
+        keep_entry.bind("<Return>", lambda _: self._apply_settings(announce=True))
+        self.controls.append(keep_entry)
+        ctk.CTkLabel(tab, text="A retenção local é controlada pelo script do pack.",
+                     text_color="#b8c2ce").grid(row=2, column=0, sticky="w", padx=14, pady=2)
+        self._button(tab, "Fazer backup", self._backup).grid(row=3, column=0, sticky="w", padx=14, pady=10)
+
+    def _build_restore_tab(self, tab) -> None:
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(1, weight=1)
+        actions = ctk.CTkFrame(tab, fg_color="transparent")
+        actions.grid(row=0, column=0, sticky="ew", padx=8, pady=(5, 7))
+        self._button(actions, "Atualizar lista", self._refresh).pack(side="left", padx=(0, 8))
+        self.restore_button = self._button(actions, "Restaurar", self._restore, state="disabled")
+        self.restore_button.pack(side="left")
+
+        frame = ctk.CTkFrame(tab, fg_color="transparent")
+        frame.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 6))
+        frame.grid_columnconfigure(0, weight=1)
+        frame.grid_rowconfigure(0, weight=1)
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Backup.Treeview", background="#24272d", fieldbackground="#24272d",
+                        foreground="#f0f2f5", borderwidth=0, rowheight=26)
+        style.map("Backup.Treeview", background=[("selected", "#225b91")],
+                  foreground=[("selected", "#ffffff")])
+        style.configure("Backup.Treeview.Heading", background="#333943", foreground="#f0f2f5", relief="flat")
+        style.map("Backup.Treeview.Heading", background=[("active", "#404958")])
+        self.tree = ttk.Treeview(frame, style="Backup.Treeview", columns=("name", "date", "origin"),
+                                 show="headings", selectmode="browse", height=5)
+        for column, heading, width in (("name", "Nome", 360), ("date", "Data", 154), ("origin", "Origem", 90)):
+            self.tree.heading(column, text=heading, anchor="w")
+            self.tree.column(column, width=width, minwidth=width // 2, stretch=column == "name")
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self._update_restore_button())
+        scrollbar = ctk.CTkScrollbar(frame, command=self.tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+
+    def _browse(self, variable: StringVar, title: str) -> None:
+        current = Path(variable.get()).expanduser()
+        start = current if current.is_absolute() and current.is_dir() else Path.home()
+        selected = filedialog.askdirectory(parent=self, title=title, initialdir=str(start))
+        if selected:
+            variable.set(str(Path(selected)))
+            self._apply_settings(announce=True)
+
+    def _validate_root(self) -> None:
+        try:
+            root = path_from_setting(self.root_var.get().strip(), "ForeverBots")
+            require_script(root, "Backup-Now.ps1")
+            if not (root / "mysql" / "bin" / "mysqldump.exe").is_file():
+                result, color = "Aviso: mysqldump.exe não encontrado em mysql\\bin.", "#f5c16c"
+            else:
+                result, color = "Pasta ForeverBots validada.", "#91d6ac"
+        except (OSError, ValueError, RuntimeError) as exc:
+            result, color = str(exc), "#f5c16c"
+        self.validation.configure(text=result, text_color=color)
+
+    def _apply_settings(self, *, announce: bool = False) -> Config | None:
+        if self.busy:
+            return None
+        try:
+            keep_count = int(self.keep_var.get())
+        except ValueError:
+            self._error("A retenção deve ser um número inteiro maior que zero.")
+            return None
+        try:
+            config = Config(self.root_var.get().strip(), self.dest_var.get().strip(), keep_count)
+            if announce or config != self.config:
+                save_config(config)
+        except (OSError, ValueError) as exc:
+            self._error(f"Não foi possível salvar a configuração: {exc}")
+            return None
+        paths_changed = (config.forever_root, config.backup_dest) != (self.config.forever_root, self.config.backup_dest)
+        self.config = config
+        self._validate_root()
+        if announce:
+            self._log("Configuração salva.")
+            self.status_var.set("Configuração salva.")
+        if paths_changed:
+            self._show_entries([])
+            self.status_var.set("Pastas alteradas. Use «Atualizar lista» para consultar os backups.")
+        return config
+
+    def _show_entries(self, entries: list[BackupEntry]) -> None:
+        self.tree.delete(*self.tree.get_children())
+        self.entries.clear()
+        for entry in entries:
+            item = self.tree.insert("", "end", values=(entry.name, entry.date.strftime("%d/%m/%Y %H:%M:%S"), entry.origin))
+            self.entries[item] = entry
+        self._update_restore_button()
+
+    def _update_restore_button(self) -> None:
+        enabled = not self.busy and bool(self.tree.selection())
+        self.restore_button.configure(state="normal" if enabled else "disabled")
+
+    def _backup(self) -> None:
+        if (config := self._apply_settings()) is not None:
+            def work(log: Log) -> list[BackupEntry]:
+                run_backup(config, log)
+                return scan_backups(config, log)
+
+            self._start("Backup em execução…", "Backup concluído.", work)
+
+    def _refresh(self) -> None:
+        if (config := self._apply_settings()) is not None:
+            self._start("Consultando backups…", "Lista de backups atualizada.", lambda log: scan_backups(config, log))
+
+    def _restore(self) -> None:
+        config = self._apply_settings()
+        selection = self.tree.selection()  # A seleção é limpa se as pastas tiverem mudado.
+        if config is None or not selection:
+            return
+        entry = self.entries[selection[0]]
+        if not messagebox.askyesno(
+            "Confirmar restauração",
+            f"Restaurar {entry.name} ({entry.origin})?\n\n"
+            "Isso substituirá as contas, os personagens e os bots atuais. "
+            "O pack também pode restaurar arquivos do servidor e configurações.",
+            parent=self, icon="warning", default="no",
+        ):
+            return
+
+        def work(log: Log) -> list[BackupEntry]:
+            run_restore(config, entry.name, log)
+            return scan_backups(config, log)
+
+        self._start("Restauração em execução…", "Restauração concluída.", work)
+
+    def _start(self, status: str, success: str, action: Callable[[Log], list[BackupEntry]]) -> None:
+        self._set_busy(True)
+        self._log(status)
+        self.status_var.set(status)
+
+        def worker() -> None:
+            try:
+                entries = action(lambda line: self.events.put(("log", line)))
+            except Exception as exc:
+                self.events.put(("error", str(exc)))
+            else:
+                self.events.put(("done", (success, entries)))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        for control in self.controls:
+            control.configure(state="disabled" if busy else "normal")
+        self._update_restore_button()
+
+    def _drain_events(self) -> None:
+        for _ in range(150):
+            try:
+                event, payload = self.events.get_nowait()
+            except Empty:
+                break
+            if event == "log":
+                self._log(payload)
+            elif event == "error":
+                self._error(payload)
+                self._set_busy(False)
+            elif event == "done":
+                status, entries = payload
+                self._show_entries(entries)
+                self.status_var.set(status)
+                self._log(status)
+                self._set_busy(False)
+        self.after(50, self._drain_events)
+
+    def _log(self, message: str) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", f"[{datetime.now():%H:%M:%S}] {message}\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def _error(self, message: str) -> None:
+        self._log(f"Erro: {message}")
+        self.status_var.set("Erro. Consulte o log de atividades.")
+
+    def _close(self) -> None:
+        if self.busy:
+            messagebox.showinfo("Operação em andamento", "Aguarde a operação terminar antes de fechar.", parent=self)
+        else:
+            self.destroy()

@@ -1,0 +1,34 @@
+import ctypes
+import os
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+
+Log = Callable[[str], None]
+
+
+def run_command(args: list[str], cwd: Path, log: Log) -> int:
+    fallback = f"cp{ctypes.windll.kernel32.GetOEMCP()}" if os.name == "nt" else "utf-8"
+    with subprocess.Popen(
+        args, cwd=cwd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as process:
+        assert process.stdout is not None
+        for raw in process.stdout:
+            try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                line = raw.decode(fallback, errors="replace")
+            if line.strip():
+                log(line.rstrip("\r\n"))
+        return process.wait()
+
+
+def run_pack_script(root: Path, script: Path, log: Log, *args: str) -> None:
+    code = run_command(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *args],
+        root, log,
+    )
+    if code != 0:
+        raise RuntimeError(f"{script.name} falhou (código {code}). Consulte o log acima.")

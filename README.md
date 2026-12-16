@@ -1,0 +1,17 @@
+# ForeverBots Backup
+
+Interface para Windows que usa o pack ForeverBots/WoWForever instalado para fazer backups e restaurações. Requer Python 3.11+, o MySQL do pack, Windows PowerShell e Robocopy.
+
+Na raiz deste repositório, execute:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m app
+```
+
+Também é possível iniciar com `python app/main.py`.
+
+Em **Pasta ForeverBots**, escolha a raiz da instalação (por exemplo, `J:\WoWForever`), que contém `repack` e `mysql`. Em **Destino (OneDrive)**, escolha a pasta sincronizada pelo OneDrive ou outro diretório. Em outro PC, basta apontar esses dois campos para os novos caminhos. A configuração fica em `config.json` na raiz do projeto, ou ao lado do `.exe` se empacotado. A seleção pelo botão **Procurar…** salva automaticamente; para edição manual ou retenção, use **Salvar** ou Enter. Iniciar uma operação também salva as alterações válidas.
+
+- **Backup:** o script do pack gera os dumps de contas, personagens e bots. A GUI copia `backups` para o destino e conserva ali até N pastas `pre-manual-*` (5 por padrão). A retenção local continua a cargo do pack. A sincronização com a nuvem é feita pelo cliente OneDrive.
+- **Restore:** clique em **Atualizar lista**, selecione um backup `pre-*` e confirme. Se houver cópia local, ela tem preferência; se houver apenas no destino, a GUI copia a pasta para o pack antes da restauração. O restore sobrescreve contas, personagens e bots e pode restaurar arquivos do servidor e configurações.
