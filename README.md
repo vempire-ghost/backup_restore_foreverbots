@@ -15,3 +15,13 @@ Em **Pasta ForeverBots**, escolha a raiz da instalação (por exemplo, `J:\WoWFo
 
 - **Backup:** o script do pack gera os dumps de contas, personagens e bots. A GUI copia `backups` para o destino e conserva ali até N pastas `pre-manual-*` (5 por padrão). A retenção local continua a cargo do pack. A sincronização com a nuvem é feita pelo cliente OneDrive.
 - **Restore:** clique em **Atualizar lista**, selecione um backup `pre-*` e confirme. Se houver cópia local, ela tem preferência; se houver apenas no destino, a GUI copia a pasta para o pack antes da restauração. O restore sobrescreve contas, personagens e bots e pode restaurar arquivos do servidor e configurações.
+
+## Gerar o executável (.exe)
+
+Com o Python 3.11 ou mais recente da série 3 instalado, abra o PowerShell na raiz do repositório e execute:
+
+```powershell
+.\Build-App.ps1
+```
+
+O script instala as dependências no ambiente virtual `.venv` e gera `dist\ForeverBotsBackup.exe`. Na primeira execução, ao salvar a configuração, o app cria `config.json` ao lado do executável.
