@@ -1,9 +1,11 @@
+import sys
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-from tkinter import StringVar, filedialog, messagebox, ttk
+from tkinter import StringVar, TclError, filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
@@ -11,6 +13,33 @@ from .backup import path_from_setting, require_script, run_backup
 from .config import Config, default_config, load_config, save_config
 from .process import Log
 from .restore import BackupEntry, run_restore, scan_backups
+
+
+def _monitor_work_area(x: int, y: int, width: int) -> tuple[int, int, int, int] | None:
+    if sys.platform != "win32":
+        return None
+
+    from ctypes import POINTER, Structure, byref, sizeof, windll
+    from ctypes.wintypes import BOOL, DWORD, HMONITOR, RECT
+
+    class MonitorInfo(Structure):
+        _fields_ = [("size", DWORD), ("monitor", RECT), ("work", RECT), ("flags", DWORD)]
+
+    monitor_from_rect = windll.user32.MonitorFromRect
+    monitor_from_rect.argtypes = (POINTER(RECT), DWORD)
+    monitor_from_rect.restype = HMONITOR
+    get_monitor_info = windll.user32.GetMonitorInfoW
+    get_monitor_info.argtypes = (HMONITOR, POINTER(MonitorInfo))
+    get_monitor_info.restype = BOOL
+
+    # Limita os ints do JSON antes de convertê-los para coordenadas Win32.
+    x, y = (max(-(2**30), min(value, 2**30)) for value in (x, y))
+    title = RECT(x, y, x + width, y + 32)
+    monitor = monitor_from_rect(byref(title), 2)  # MONITOR_DEFAULTTONEAREST
+    info = MonitorInfo(size=sizeof(MonitorInfo))
+    if monitor and get_monitor_info(monitor, byref(info)):
+        return info.work.left, info.work.top, info.work.right, info.work.bottom
+    return None
 
 
 class BackupApp(ctk.CTk):
@@ -40,12 +69,32 @@ class BackupApp(ctk.CTk):
         self.keep_var = StringVar(value=str(self.config.keep_count))
         self.status_var = StringVar(value="Pronto.")
         self._build()
+        self._restore_window_position()
         self._validate_root()
         if load_error is not None:
             self._log(f"Não foi possível ler config.json; usando valores padrão: {load_error}")
         self.after(50, self._drain_events)
         if self.config.forever_root or self.config.backup_dest:
             self._refresh()
+
+    def _restore_window_position(self) -> None:
+        x, y = self.config.window_x, self.config.window_y
+        if x is None or y is None:
+            return
+
+        self.update_idletasks()
+        width = self.winfo_width()
+        left, top, right, bottom = _monitor_work_area(x, y, width) or (
+            0, 0, self.winfo_screenwidth(), self.winfo_screenheight(),
+        )
+        visible = min(64, width, right - left, bottom - top)
+        if not left - width + visible <= x <= right - visible or not top <= y <= bottom - visible:
+            # Quando o título não está acessível, traz a janela para dentro da área útil.
+            x = min(max(x, left), max(left, right - width))
+            y = min(max(y, top), max(top, bottom - self.winfo_height()))
+
+        # O '+' indica coordenada absoluta no Tk, inclusive em '+-100'.
+        self.geometry(f"+{x}+{y}")
 
     def _build(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -177,7 +226,8 @@ class BackupApp(ctk.CTk):
             self._error("A retenção deve ser um número inteiro maior que zero.")
             return None
         try:
-            config = Config(self.root_var.get().strip(), self.dest_var.get().strip(), keep_count)
+            config = replace(self.config, forever_root=self.root_var.get().strip(),
+                             backup_dest=self.dest_var.get().strip(), keep_count=keep_count)
             if announce or config != self.config:
                 save_config(config)
         except (OSError, ValueError) as exc:
@@ -294,5 +344,10 @@ class BackupApp(ctk.CTk):
     def _close(self) -> None:
         if self.busy:
             messagebox.showinfo("Operação em andamento", "Aguarde a operação terminar antes de fechar.", parent=self)
-        else:
+            return
+        try:
+            save_config(replace(self.config, window_x=self.winfo_x(), window_y=self.winfo_y()))
+        except (OSError, ValueError, TclError):
+            pass
+        finally:
             self.destroy()

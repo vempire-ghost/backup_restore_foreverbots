@@ -17,12 +17,18 @@ class Config:
     forever_root: str = ""
     backup_dest: str = ""
     keep_count: int = 5
+    window_x: int | None = None
+    window_y: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.forever_root, str) or not isinstance(self.backup_dest, str):
             raise ValueError("Os caminhos da configuração devem ser textos.")
         if type(self.keep_count) is not int or self.keep_count < 1:
             raise ValueError("A retenção deve ser um número inteiro maior que zero.")
+        for name in ("window_x", "window_y"):
+            value = getattr(self, name)
+            if value is not None and type(value) is not int:
+                raise ValueError(f"{name} deve ser um número inteiro.")
 
 
 def default_config() -> Config:
@@ -50,7 +56,11 @@ def load_config(path: Path | None = None) -> Config:
 
     if not isinstance(data, dict):
         raise ValueError("config.json deve conter um objeto JSON.")
-    return Config(data.get("forever_root", ""), data.get("backup_dest", ""), data.get("keep_count", 5))
+    for name in ("window_x", "window_y"):
+        if name in data and type(data[name]) is not int:
+            raise ValueError(f"{name} deve ser um número inteiro.")
+    return Config(data.get("forever_root", ""), data.get("backup_dest", ""), data.get("keep_count", 5),
+                  data.get("window_x"), data.get("window_y"))
 
 
 def save_config(config: Config, path: Path | None = None) -> None:
@@ -60,7 +70,8 @@ def save_config(config: Config, path: Path | None = None) -> None:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                 prefix=".config-", suffix=".tmp", delete=False) as stream:
             temp_path = Path(stream.name)
-            json.dump(asdict(config), stream, ensure_ascii=False, indent=2)
+            data = {key: value for key, value in asdict(config).items() if value is not None}
+            json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
         temp_path.replace(path)
     finally:
