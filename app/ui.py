@@ -5,12 +5,13 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-from tkinter import StringVar, TclError, filedialog, messagebox, ttk
+from tkinter import StringVar, TclError, filedialog, messagebox, simpledialog, ttk
 
 import customtkinter as ctk
 
-from .backup import path_from_setting, require_script, run_backup
+from .backup import path_from_setting, require_script, run_backup, validate_backup_paths
 from .config import Config, default_config, load_config, save_config
+from .mysql import HOST, mysql_is_active, read_mysql_port, shutdown_mysql
 from .process import Log
 from .restore import BackupEntry, run_restore, scan_backups
 
@@ -257,12 +258,52 @@ class BackupApp(ctk.CTk):
         self.restore_button.configure(state="normal" if enabled else "disabled")
 
     def _backup(self) -> None:
-        if (config := self._apply_settings()) is not None:
-            def work(log: Log) -> list[BackupEntry]:
-                run_backup(config, log)
-                return scan_backups(config, log)
+        if (config := self._apply_settings()) is None:
+            return
+        try:
+            root, _, _ = validate_backup_paths(config)
+            port = read_mysql_port(root)
+        except (OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
 
-            self._start("Backup em execução…", "Backup concluído.", work)
+        try:
+            active = mysql_is_active(port)
+        except OSError as exc:
+            self._log(f"Aviso: não foi possível confirmar se há MySQL em {HOST}:{port}: {exc}. "
+                      "Tentando o backup sem encerrar nenhum serviço.")
+            active = False
+
+        password = None
+        if active and messagebox.askyesno(
+            "MySQL ativo",
+            f"Há um MySQL ativo em {HOST}, na porta {port}. Deseja encerrá-lo temporariamente?\n\n"
+            "O script do pack iniciará o MySQL necessário para o dump. Se escolher Não, "
+            "o backup será tentado com o MySQL atual ainda em execução.",
+            parent=self, icon="warning", default="no",
+        ):
+            password = simpledialog.askstring(
+                "Senha do MySQL",
+                "Informe a senha do usuário root do MySQL ativo.\nSe o root não tiver senha, deixe em branco.",
+                parent=self, show="*",
+            )
+            if password is None:
+                status = "Backup cancelado. O MySQL não foi encerrado."
+                self.status_var.set(status)
+                self._log(status)
+                return
+
+        def work(log: Log) -> list[BackupEntry]:
+            nonlocal password
+            if password is not None:
+                try:
+                    shutdown_mysql(root, port, password, log)
+                finally:
+                    password = None
+            run_backup(config, log)
+            return scan_backups(config, log)
+
+        self._start("Backup em execução…", "Backup concluído.", work)
 
     def _refresh(self) -> None:
         if (config := self._apply_settings()) is not None:

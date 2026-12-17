@@ -1,0 +1,202 @@
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, call, patch
+
+from app import mysql, ui
+from app.config import Config
+from app.process import run_command
+
+
+class MySqlTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_reads_same_port_as_pack(self):
+        self.assertEqual(mysql.read_mysql_port(self.root), 3307)
+        ini = self.root / "config" / "my.ini"
+        ini.parent.mkdir()
+        ini.write_text("[mysqld]\n# port=3306\n", encoding="utf-8")
+        self.assertEqual(mysql.read_mysql_port(self.root), 3307)
+        ini.write_text("[mysqld]\n PORT = 4412 # MySQL\n[client]\nport=4413\n", encoding="utf-8-sig")
+        self.assertEqual(mysql.read_mysql_port(self.root), 4412)
+        ini.write_text("port=65536\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            mysql.read_mysql_port(self.root)
+
+    def test_probe_distinguishes_mysql_from_another_service(self):
+        greeting = b"\x0a8.0.40\0" + b"\x01\0\0\0abcdefgh\0\xff\xff"
+        error = b"\xff\x10\x04#08004Too many connections"
+        for packet, expected in ((greeting, True), (error, True), (b"HTTP/1.1 200 OK\r\n", False)):
+            with self.subTest(packet=packet), patch.object(mysql.socket, "create_connection") as connect:
+                sock = connect.return_value
+                sock.__enter__.return_value = sock
+                if expected:
+                    sock.recv.side_effect = [len(packet).to_bytes(3, "little") + b"\0", packet[:3], packet[3:]]
+                else:
+                    sock.recv.return_value = packet[:4]
+                self.assertEqual(mysql.mysql_is_active(4412), expected)
+                connect.assert_called_once_with(("127.0.0.1", 4412), timeout=1.0)
+
+    def test_probe_distinguishes_refusal_from_inconclusive_error(self):
+        with patch.object(mysql.socket, "create_connection", side_effect=ConnectionRefusedError):
+            self.assertFalse(mysql.mysql_is_active(4412))
+        with patch.object(mysql.socket, "create_connection", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                mysql.mysql_is_active(4412)
+
+    def test_wait_retries_until_refusal(self):
+        with patch.object(mysql, "sleep"), patch.object(
+            mysql.socket, "create_connection", side_effect=[TimeoutError, nullcontext(), ConnectionRefusedError],
+        ) as connect:
+            mysql.wait_for_port_release(4412)
+        self.assertEqual(connect.call_count, 3)
+
+    def test_wait_times_out_if_port_stays_occupied(self):
+        with patch.object(mysql, "sleep"), patch.object(mysql, "monotonic", side_effect=[0, 0, 1, 20]), \
+                patch.object(mysql.socket, "create_connection", return_value=nullcontext()):
+            with self.assertRaisesRegex(RuntimeError, "porta 4412 não foi liberada"):
+                mysql.wait_for_port_release(4412)
+
+    def fake_admin(self):
+        admin = self.root / "mysql" / "bin" / "mysqladmin.exe"
+        admin.parent.mkdir(parents=True)
+        admin.touch()
+        return admin
+
+    def test_credentials_are_escaped_removed_and_never_logged(self):
+        admin = self.fake_admin()
+        password = " secret\\\"'#;\n\r\t\b "
+        expected = r'''[client]
+password=" secret\\\"'#;\n\r\t\b "
+'''
+        for result in (0, 1, subprocess.TimeoutExpired("mysqladmin", 25)):
+            with self.subTest(result=result):
+                def fake_command(args, cwd, log, *, timeout, env):
+                    self.assertEqual(args[0], str(admin))
+                    self.assertEqual(cwd, self.root)
+                    self.assertEqual(args[-1], "shutdown")
+                    self.assertNotIn(password.strip(), " ".join(args))
+                    self.assertFalse(any(arg.startswith(("--password", "-p")) for arg in args))
+                    self.assertIn("--port=4412", args)
+                    self.assertIn("--host=127.0.0.1", args)
+                    self.assertNotIn("MYSQL_PWD", env)
+                    self.assertFalse(Path(env["MYSQL_TEST_LOGIN_FILE"]).exists())
+                    self.assertGreater(timeout, 0)
+                    prefix = "--defaults-file="
+                    self.assertTrue(args[1].startswith(prefix))
+                    paths.append(Path(args[1][len(prefix):]))
+                    self.assertEqual(paths[-1].read_bytes(), expected.encode())
+                    log("Access denied: secret")
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                paths, logs = [], []
+                with patch.dict(os.environ, {"MYSQL_PWD": "inherited"}), \
+                        patch.object(mysql, "run_command", side_effect=fake_command), \
+                        patch.object(mysql, "wait_for_port_release") as wait:
+                    if result == 0:
+                        mysql.shutdown_mysql(self.root, 4412, password, logs.append)
+                        wait.assert_called_once_with(4412)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "mysqladmin"):
+                            mysql.shutdown_mysql(self.root, 4412, password, logs.append)
+                        wait.assert_not_called()
+                self.assertEqual(len(paths), 1)
+                self.assertFalse(paths[0].exists())
+                self.assertNotIn("secret", "\n".join(logs))
+
+    def test_blank_password_has_no_password_option(self):
+        self.fake_admin()
+        with patch.object(mysql, "run_command", return_value=0) as command, \
+                patch.object(mysql, "wait_for_port_release"):
+            mysql.shutdown_mysql(self.root, 4412, "", Mock())
+        args = command.call_args.args[0]
+        self.assertEqual(args[1], "--no-defaults")
+        self.assertFalse(any(arg == "-p" or arg.startswith("--password") for arg in args))
+
+    def test_missing_admin_reports_error_without_running_command(self):
+        with patch.object(mysql, "run_command") as command:
+            with self.assertRaisesRegex(RuntimeError, "mysqladmin.exe não encontrado"):
+                mysql.shutdown_mysql(self.root, 4412, "", Mock())
+            command.assert_not_called()
+
+    def test_process_timeout_does_not_wait_for_silent_child(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run_command([sys.executable, "-c", "import time; time.sleep(60)"], self.root, Mock(), timeout=0.2)
+
+
+class BackupUiTests(unittest.TestCase):
+    def setUp(self):
+        self.gui = Mock()
+        self.config = Config()
+        self.gui._apply_settings.return_value = self.config
+        self.root = Path("pack")
+        self.enterContext(patch.object(ui, "validate_backup_paths", return_value=(self.root, None, None)))
+        self.enterContext(patch.object(ui, "read_mysql_port", return_value=4412))
+        self.probe = self.enterContext(patch.object(ui, "mysql_is_active", return_value=True))
+        self.confirm = self.enterContext(patch.object(ui.messagebox, "askyesno", return_value=True))
+        self.password = self.enterContext(patch.object(ui.simpledialog, "askstring", return_value=""))
+        self.shutdown = self.enterContext(patch.object(ui, "shutdown_mysql"))
+        self.backup = self.enterContext(patch.object(ui, "run_backup"))
+        self.enterContext(patch.object(ui, "scan_backups"))
+        self.log = Mock()
+
+    def start_backup(self):
+        ui.BackupApp._backup(self.gui)
+        self.shutdown.assert_not_called()
+        self.backup.assert_not_called()
+        self.gui._start.assert_called_once()
+        return self.gui._start.call_args.args[2]
+
+    def test_inactive_mysql_runs_backup_without_dialogs(self):
+        self.probe.return_value = False
+        self.start_backup()(self.log)
+        self.confirm.assert_not_called()
+        self.password.assert_not_called()
+        self.shutdown.assert_not_called()
+        self.backup.assert_called_once_with(self.config, self.log)
+
+    def test_declining_shutdown_runs_backup_unchanged(self):
+        self.confirm.return_value = False
+        self.start_backup()(self.log)
+        self.confirm.assert_called_once()
+        self.password.assert_not_called()
+        self.shutdown.assert_not_called()
+        self.backup.assert_called_once_with(self.config, self.log)
+
+    def test_inconclusive_probe_logs_warning_without_trying_shutdown(self):
+        self.probe.side_effect = TimeoutError
+        self.start_backup()(self.log)
+        self.gui._log.assert_called_once()
+        self.confirm.assert_not_called()
+        self.shutdown.assert_not_called()
+        self.backup.assert_called_once_with(self.config, self.log)
+
+    def test_canceling_password_does_not_start_worker(self):
+        self.password.return_value = None
+        ui.BackupApp._backup(self.gui)
+        self.gui._start.assert_not_called()
+        self.shutdown.assert_not_called()
+        self.backup.assert_not_called()
+
+    def test_confirming_runs_shutdown_before_backup(self):
+        order = Mock()
+        order.attach_mock(self.shutdown, "shutdown")
+        order.attach_mock(self.backup, "backup")
+        self.start_backup()(self.log)
+        self.password.assert_called_once()
+        self.assertEqual(self.password.call_args.kwargs["show"], "*")
+        self.assertEqual(order.mock_calls, [call.shutdown(self.root, 4412, "", self.log),
+                                           call.backup(self.config, self.log)])
+
+    def test_shutdown_or_wait_failure_blocks_backup(self):
+        self.shutdown.side_effect = RuntimeError("porta ocupada")
+        with self.assertRaisesRegex(RuntimeError, "porta ocupada"):
+            self.start_backup()(self.log)
+        self.backup.assert_not_called()

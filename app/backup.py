@@ -59,15 +59,20 @@ def copy_local_config(root: Path, backup_folder: Path, log: Log) -> None:
     log(f"Configuração local copiada para {target}.")
 
 
-def run_backup(config: Config, log: Log) -> None:
-    log("Validando a pasta ForeverBots e o destino…")
+def validate_backup_paths(config: Config) -> tuple[Path, Path, Path]:
     root = path_from_setting(config.forever_root, "ForeverBots")
     script = require_script(root, "Backup-Now.ps1")
+    dest = path_from_setting(config.backup_dest, "de destino")
+    validate_separate_folders(root / "backups", dest)
+    return root, script, dest
+
+
+def run_backup(config: Config, log: Log) -> None:
+    log("Validando a pasta ForeverBots e o destino…")
+    root, script, dest = validate_backup_paths(config)
     if not (root / "mysql" / "bin" / "mysqldump.exe").is_file():
         log("Aviso: mysql\\bin\\mysqldump.exe não encontrado. O pack verificará o MySQL.")
     local = root / "backups"
-    dest = path_from_setting(config.backup_dest, "de destino")
-    validate_separate_folders(local, dest)
     dest.mkdir(parents=True, exist_ok=True)
 
     log("Executando o backup das bases auth, characters e playerbot pelo pack…")

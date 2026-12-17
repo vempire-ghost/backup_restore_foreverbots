@@ -7,15 +7,26 @@ from pathlib import Path
 Log = Callable[[str], None]
 
 
-def run_command(args: list[str], cwd: Path, log: Log) -> int:
+def run_command(args: list[str], cwd: Path, log: Log, *,
+                timeout: float | None = None, env: dict[str, str] | None = None) -> int:
     fallback = f"cp{ctypes.windll.kernel32.GetOEMCP()}" if os.name == "nt" else "utf-8"
     with subprocess.Popen(
-        args, cwd=cwd, stdin=subprocess.DEVNULL,
+        args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ) as process:
         assert process.stdout is not None
-        for raw in process.stdout:
+        if timeout is None:
+            lines = process.stdout  # Mantém o log em tempo real para os scripts do pack.
+        else:
+            try:
+                output, _ = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+            lines = output.splitlines()
+        for raw in lines:
             try:
                 line = raw.decode("utf-8")
             except UnicodeDecodeError:

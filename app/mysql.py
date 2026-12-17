@@ -1,0 +1,130 @@
+import os
+import re
+import socket
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+
+from .process import Log, run_command
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 3307
+
+
+def read_mysql_port(root: Path) -> int:
+    try:
+        ini = (root / "config" / "my.ini").read_text(encoding="utf-8-sig", errors="replace")
+    except FileNotFoundError:
+        return DEFAULT_PORT
+    # Mesma regra do Get-OurMySqlPort: primeira diretiva port no arquivo do pack.
+    match = re.search(r"^\s*port\s*=\s*([0-9]+)", ini, re.MULTILINE | re.IGNORECASE)
+    port = int(match[1]) if match else DEFAULT_PORT
+    if not 1 <= port <= 65535:
+        raise ValueError("Porta MySQL fora do intervalo válido em config\\my.ini.")
+    return port
+
+
+def _receive(sock: socket.socket, size: int, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("tempo limite do handshake MySQL excedido")
+        sock.settimeout(remaining)
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def mysql_is_active(port: int, timeout: float = 1.0) -> bool:
+    """Detecta o protocolo pelo primeiro pacote do servidor, sem autenticar.
+
+    Erros de rede inconclusivos são propagados; porta recusada não é um erro.
+    """
+    deadline = monotonic() + timeout
+    try:
+        connection = socket.create_connection((HOST, port), timeout=timeout)
+    except ConnectionRefusedError:
+        return False
+    with connection:
+        header = _receive(connection, 4, deadline)
+        if len(header) != 4 or header[3] != 0:
+            return False
+        size = int.from_bytes(header[:3], "little")
+        if not 9 <= size <= 4096:
+            return False
+        packet = _receive(connection, size, deadline)
+    if len(packet) != size:
+        return False
+    if packet[0] == 10:  # Protocolo v10: versão terminada em NUL e campos fixos.
+        end = packet.find(b"\0", 1)
+        return end > 1 and packet[1:2].isdigit() and end + 16 <= size and packet[end + 13] == 0
+    # MySQL também pode enviar um pacote ERR antes do handshake (ex.: excesso de conexões).
+    return packet[0] == 0xff and packet[3:4] == b"#" and packet[4:9].isalnum()
+
+
+def wait_for_port_release(port: int, timeout: float = 20.0) -> None:
+    deadline = monotonic() + timeout
+    while (remaining := deadline - monotonic()) > 0:
+        try:
+            with socket.create_connection((HOST, port), timeout=min(0.5, remaining)):
+                pass
+        except ConnectionRefusedError:
+            return
+        except TimeoutError:
+            pass  # Timeout não prova que a porta foi liberada.
+        except OSError as exc:
+            raise RuntimeError(f"Não foi possível verificar se a porta {port} foi liberada: {exc}") from exc
+        sleep(min(0.25, max(0, deadline - monotonic())))
+    raise RuntimeError(f"A porta {port} não foi liberada em {timeout:g} s. "
+                       "Verifique o MySQL em execução antes de tentar novamente.")
+
+
+def shutdown_mysql(root: Path, port: int, password: str, log: Log) -> None:
+    admin = root / "mysql" / "bin" / "mysqladmin.exe"
+    if not admin.is_file():
+        raise RuntimeError(f"mysqladmin.exe não encontrado em {admin.parent}. Verifique a pasta ForeverBots.")
+
+    log(f"Solicitando o encerramento do MySQL em {HOST}:{port}…")
+    try:
+        with TemporaryDirectory(prefix="foreverbots-mysql-") as temp:
+            options = Path(temp) / "client.ini"
+            defaults = "--no-defaults"
+            if password:
+                if "\0" in password:
+                    raise RuntimeError("A senha MySQL não pode conter um caractere NUL.")
+                escaped = password.translate(str.maketrans({
+                    '\\': r'\\', '"': r'\"', '\n': r'\n', '\r': r'\r', '\t': r'\t', '\b': r'\b',
+                }))
+                options.write_bytes(f'[client]\npassword="{escaped}"\n'.encode("utf-8"))
+                defaults = f"--defaults-file={options}"
+
+            env = os.environ.copy()
+            env.pop("MYSQL_PWD", None)
+            # Ignora .mylogin.cnf, que o MySQL lê até com --no-defaults.
+            env["MYSQL_TEST_LOGIN_FILE"] = str(Path(temp) / "no-login.cnf")
+            args = [str(admin), defaults, f"--host={HOST}", f"--port={port}", "--protocol=TCP",
+                    "--user=root", "--connect-timeout=3", "--shutdown-timeout=20", "shutdown"]
+
+            def log_diagnostic(line: str) -> None:
+                # Não replica texto retornado pelo cliente ou servidor no log de credenciais.
+                if "access denied" in line.casefold():
+                    log("MySQL negou o acesso da conta root.")
+
+            code = run_command(args, root, log_diagnostic, timeout=25, env=env)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("O mysqladmin não concluiu o encerramento a tempo. "
+                           "Verifique se o MySQL ainda está em execução antes de tentar novamente.") from None
+    except (OSError, UnicodeError):
+        raise RuntimeError("Não foi possível executar o mysqladmin ou preparar/remover o arquivo temporário. "
+                           "Verifique a pasta ForeverBots e as permissões da pasta temporária.") from None
+
+    if code != 0:
+        raise RuntimeError(f"mysqladmin shutdown falhou (código {code}). Confira a senha do root e se a conta "
+                           f"tem permissão SHUTDOWN no MySQL da porta {port}.")
+    log(f"Aguardando a liberação da porta {port}…")
+    wait_for_port_release(port)
+    log(f"Porta {port} liberada. Iniciando o backup.")
