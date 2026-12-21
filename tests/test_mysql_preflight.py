@@ -1,4 +1,6 @@
+import ctypes
 import os
+import struct
 import subprocess
 import sys
 import unittest
@@ -51,17 +53,86 @@ class MySqlTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 mysql.mysql_is_active(4412)
 
-    def test_wait_retries_until_refusal(self):
-        with patch.object(mysql, "sleep"), patch.object(
-            mysql.socket, "create_connection", side_effect=[TimeoutError, nullcontext(), ConnectionRefusedError],
-        ) as connect:
+    def test_windows_wait_returns_without_connecting_when_no_listener_exists(self):
+        with patch.object(mysql.os, "name", "nt"), \
+                patch.object(mysql, "_windows_listener_pids", return_value=set()) as listeners, \
+                patch.object(mysql.socket, "create_connection", side_effect=TimeoutError) as connect:
+            mysql.wait_for_port_release(4412)
+        listeners.assert_called_once_with(4412)
+        connect.assert_not_called()
+
+    def test_windows_wait_retries_until_listener_exits(self):
+        with patch.object(mysql.os, "name", "nt"), patch.object(mysql, "sleep") as sleep, \
+                patch.object(mysql, "_windows_listener_pids", side_effect=[{123}, set()]) as listeners:
+            mysql.wait_for_port_release(4412)
+        self.assertEqual(listeners.call_args_list, [call(4412), call(4412)])
+        sleep.assert_called_once()
+
+    def test_windows_wait_reports_port_and_remaining_pids(self):
+        with patch.object(mysql.os, "name", "nt"), patch.object(mysql, "sleep"), \
+                patch.object(mysql, "monotonic", side_effect=[0, 19.9, 20]), \
+                patch.object(mysql, "_windows_listener_pids", side_effect=[{99}, {456, 123}]):
+            with self.assertRaisesRegex(RuntimeError, r"porta 4412 .*LISTEN \(PID\(s\): 123, 456\)"):
+                mysql.wait_for_port_release(4412)
+
+    def test_windows_wait_reports_api_error(self):
+        with patch.object(mysql.os, "name", "nt"), \
+                patch.object(mysql.ctypes, "windll", create=True) as dll, \
+                patch.object(mysql.socket, "create_connection") as connect:
+            dll.iphlpapi.GetExtendedTcpTable.return_value = 5
+            with self.assertRaisesRegex(RuntimeError, r"Não foi possível verificar .*porta 4412.*Win32 5"):
+                mysql.wait_for_port_release(4412)
+        connect.assert_not_called()
+
+    def test_windows_listener_table_reads_ports_and_pids_after_buffer_growth(self):
+        ipv4, ipv6 = mysql.socket.AF_INET, mysql.socket.AF_INET6
+
+        def ipv4_row(port, pid):
+            # Port ocupa os primeiros dois bytes do DWORD, em ordem de rede.
+            return struct.pack("<II", 2, 0) + struct.pack("!H", port) + b"\xff\xff" + struct.pack("<III", 0, 0, pid)
+
+        tables = {
+            ipv4: struct.pack("<I", 3) + ipv4_row(4412, 123) + ipv4_row(4413, 999) + ipv4_row(4412, 123),
+            ipv6: struct.pack("<I", 1) + bytes(20) + struct.pack("!H", 4412) + bytes(26) + struct.pack("<II", 2, 456),
+        }
+
+        def query(buffer, size, order, family, table_class, reserved):
+            self.assertEqual((order, table_class, reserved), (0, 3, 0))
+            size = ctypes.cast(size, ctypes.POINTER(ctypes.c_uint32)).contents
+            if buffer is None:
+                size.value = 4
+                return 122
+            data = tables[family]
+            if size.value < len(data):
+                size.value = len(data)
+                return 122
+            ctypes.memmove(buffer, data, len(data))
+            return 0
+
+        with patch.object(mysql.ctypes, "windll", create=True) as dll:
+            api = dll.iphlpapi.GetExtendedTcpTable
+            api.side_effect = query
+            self.assertEqual(mysql._windows_listener_pids(4412), {123, 456})
+        self.assertEqual(api.call_count, 6)
+
+    def test_socket_fallback_retries_until_refusal(self):
+        with patch.object(mysql.os, "name", "posix"), patch.object(mysql, "sleep"), \
+                patch.object(mysql.socket, "create_connection",
+                             side_effect=[TimeoutError, nullcontext(), ConnectionRefusedError]) as connect:
             mysql.wait_for_port_release(4412)
         self.assertEqual(connect.call_count, 3)
 
-    def test_wait_times_out_if_port_stays_occupied(self):
-        with patch.object(mysql, "sleep"), patch.object(mysql, "monotonic", side_effect=[0, 0, 1, 20]), \
-                patch.object(mysql.socket, "create_connection", return_value=nullcontext()):
-            with self.assertRaisesRegex(RuntimeError, "porta 4412 não foi liberada"):
+    def test_socket_fallback_reports_inconclusive_timeout(self):
+        with patch.object(mysql.os, "name", "posix"), \
+                patch.object(mysql, "monotonic", side_effect=[0, 0, 20]), \
+                patch.object(mysql.socket, "create_connection", side_effect=TimeoutError):
+            with self.assertRaisesRegex(RuntimeError, "porta 4412.*resultado inconclusivo"):
+                mysql.wait_for_port_release(4412)
+
+    def test_socket_fallback_reports_unexpected_network_error(self):
+        with patch.object(mysql.os, "name", "posix"), \
+                patch.object(mysql.socket, "create_connection", side_effect=OSError("rede indisponível")):
+            with self.assertRaisesRegex(RuntimeError, "Não foi possível verificar .*porta 4412.*rede indisponível"):
                 mysql.wait_for_port_release(4412)
 
     def fake_admin(self):
@@ -105,6 +176,7 @@ password=" secret\\\"'#;\n\r\t\b "
                     if result == 0:
                         mysql.shutdown_mysql(self.root, 4412, password, logs.append)
                         wait.assert_called_once_with(4412)
+                        self.assertEqual(logs[-1], "Porta 4412 liberada.")
                     else:
                         with self.assertRaisesRegex(RuntimeError, "mysqladmin"):
                             mysql.shutdown_mysql(self.root, 4412, password, logs.append)

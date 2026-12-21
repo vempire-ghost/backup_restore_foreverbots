@@ -1,3 +1,4 @@
+import ctypes
 import os
 import re
 import socket
@@ -10,6 +11,25 @@ from .process import Log, run_command
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 3307
+_TCP_TABLE_OWNER_PID_LISTENER = 3
+_ERROR_INSUFFICIENT_BUFFER = 122
+
+# O DWORD do Windows tem 32 bits, inclusive no Python de 64 bits.
+_DWORD = ctypes.c_uint32
+
+
+class _Tcp4ListenerRow(ctypes.Structure):
+    _fields_ = [(name, _DWORD) for name in (
+        "state", "local_addr", "local_port", "remote_addr", "remote_port", "pid",
+    )]
+
+
+class _Tcp6ListenerRow(ctypes.Structure):
+    _fields_ = [
+        ("local_addr", ctypes.c_ubyte * 16), ("local_scope_id", _DWORD), ("local_port", _DWORD),
+        ("remote_addr", ctypes.c_ubyte * 16), ("remote_scope_id", _DWORD), ("remote_port", _DWORD),
+        ("state", _DWORD), ("pid", _DWORD),
+    ]
 
 
 def read_mysql_port(root: Path, *, require_config: bool = False) -> int:
@@ -69,21 +89,77 @@ def mysql_is_active(port: int, timeout: float = 1.0) -> bool:
     return packet[0] == 0xff and packet[3:4] == b"#" and packet[4:9].isalnum()
 
 
+def _listener_pids(table, row_type, port: int) -> set[int]:
+    # O cabeçalho e as estruturas de linha têm alinhamento de 4 bytes.
+    offset = ctypes.sizeof(_DWORD)
+    if len(table) < offset:
+        raise OSError("GetExtendedTcpTable retornou um cabeçalho incompleto.")
+    count = _DWORD.from_buffer(table).value
+    if count > (len(table) - offset) // ctypes.sizeof(row_type):
+        raise OSError("GetExtendedTcpTable retornou uma tabela de listeners incompleta.")
+    rows = (row_type * count).from_buffer(table, offset)
+    return {row.pid for row in rows if socket.ntohs(row.local_port & 0xffff) == port}
+
+
+def _read_windows_listener_table(query, family: int):
+    size = _DWORD()
+    table = None
+    # A tabela pode crescer entre a consulta do tamanho e a leitura.
+    for _ in range(5):
+        result = query(table, ctypes.byref(size), 0, family, _TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if result == 0 and table is not None:
+            return table
+        if result != _ERROR_INSUFFICIENT_BUFFER or not size.value:
+            raise OSError(f"GetExtendedTcpTable (família {family}): código Win32 {result}.")
+        table = ctypes.create_string_buffer(size.value)
+    raise OSError(f"GetExtendedTcpTable (família {family}): buffer ainda insuficiente (Win32 {result}).")
+
+
+def _windows_listener_pids(port: int) -> set[int]:
+    query = ctypes.windll.iphlpapi.GetExtendedTcpTable
+    query.argtypes = (ctypes.c_void_p, ctypes.POINTER(_DWORD), ctypes.c_int, _DWORD, ctypes.c_int, _DWORD)
+    query.restype = _DWORD
+    pids = set()
+    for family, row_type in ((socket.AF_INET, _Tcp4ListenerRow), (socket.AF_INET6, _Tcp6ListenerRow)):
+        pids.update(_listener_pids(_read_windows_listener_table(query, family), row_type, port))
+    return pids
+
+
 def wait_for_port_release(port: int, timeout: float = 20.0) -> None:
     deadline = monotonic() + timeout
-    while (remaining := deadline - monotonic()) > 0:
+    windows = os.name == "nt"
+    inconclusive = f"Não foi possível verificar se a porta {port} foi liberada"
+    failure = f"{inconclusive}: prazo esgotado sem uma consulta."
+    while True:
         try:
-            with socket.create_connection((HOST, port), timeout=min(0.5, remaining)):
-                pass
-        except ConnectionRefusedError:
-            return
-        except TimeoutError:
-            pass  # Timeout não prova que a porta foi liberada.
-        except OSError as exc:
-            raise RuntimeError(f"Não foi possível verificar se a porta {port} foi liberada: {exc}") from exc
-        sleep(min(0.25, max(0, deadline - monotonic())))
-    raise RuntimeError(f"A porta {port} não foi liberada em {timeout:g} s. "
-                       "Verifique o MySQL em execução antes de tentar novamente.")
+            if windows:
+                pids = _windows_listener_pids(port)
+                if not pids:
+                    return
+                owners = ", ".join(map(str, sorted(pids)))
+                failure = (f"A porta {port} não foi liberada em {timeout:g} s: ainda em LISTEN "
+                           f"(PID(s): {owners}). Outro processo ou servidor pode estar usando a porta.")
+            else:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    with socket.create_connection((HOST, port), timeout=min(0.5, remaining)):
+                        pass
+                except ConnectionRefusedError:
+                    return
+                except TimeoutError:
+                    failure = f"{inconclusive}: a tentativa de conexão expirou (resultado inconclusivo)."
+                else:
+                    failure = (f"A porta {port} não foi liberada em {timeout:g} s: "
+                               "outro processo ou servidor pode estar usando a porta.")
+        except (OSError, AttributeError) as exc:
+            raise RuntimeError(f"{inconclusive}: {exc}") from exc
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(0.25, remaining))
+    raise RuntimeError(failure)
 
 
 def shutdown_mysql(root: Path, port: int, password: str, log: Log) -> None:
