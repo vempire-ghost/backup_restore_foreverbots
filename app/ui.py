@@ -16,6 +16,22 @@ from .process import Log
 from .restore import BackupEntry, run_restore, scan_backups
 
 
+def _confirm_mysql_shutdown(parent, port: int, details: str) -> bool:
+    return messagebox.askyesno(
+        "MySQL ativo",
+        f"Há um MySQL ativo em {HOST}, na porta {port}. Deseja solicitar um encerramento normal?\n\n{details}",
+        parent=parent, icon="warning", default="no",
+    )
+
+
+def _ask_mysql_password(parent) -> str | None:
+    return simpledialog.askstring(
+        "Senha do MySQL",
+        "Informe a senha do usuário root do MySQL ativo.\nSe o root não tiver senha, deixe em branco.",
+        parent=parent, show="*",
+    )
+
+
 def _monitor_work_area(x: int, y: int, width: int) -> tuple[int, int, int, int] | None:
     if sys.platform != "win32":
         return None
@@ -105,8 +121,10 @@ class BackupApp(ctk.CTk):
         header = ctk.CTkFrame(self)
         header.grid(row=0, column=0, sticky="ew", padx=18, pady=(16, 6))
         header.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(header, text="ForeverBots Backup", font=ctk.CTkFont(size=24, weight="bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 5))
+        title_row = ctk.CTkFrame(header, fg_color="transparent")
+        title_row.grid(row=0, column=0, columnspan=3, sticky="ew", padx=14, pady=(10, 5))
+        ctk.CTkLabel(title_row, text="ForeverBots Backup", font=ctk.CTkFont(size=24, weight="bold")).pack(side="left")
+        self._button(title_row, "Verificar / parar MySQL", self._check_mysql, width=165).pack(side="right")
         self._path_row(header, 1, "Pasta ForeverBots", self.root_var)
         self._path_row(header, 2, "Destino (OneDrive)", self.dest_var)
         self.validation = ctk.CTkLabel(header, text="", anchor="w", justify="left", wraplength=500)
@@ -257,6 +275,45 @@ class BackupApp(ctk.CTk):
         enabled = not self.busy and bool(self.tree.selection())
         self.restore_button.configure(state="normal" if enabled else "disabled")
 
+    def _check_mysql(self) -> None:
+        if self.busy:
+            return
+        try:
+            root = path_from_setting(self.root_var.get().strip(), "ForeverBots")
+            if not root.is_dir():
+                raise ValueError(f"Pasta ForeverBots não encontrada ou inválida: {root}")
+            port = read_mysql_port(root, require_config=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._error(str(exc))
+            return
+
+        endpoint = f"{HOST}:{port}"
+        try:
+            active = mysql_is_active(port)
+        except OSError as exc:
+            self._error(f"Não foi possível confirmar se há MySQL em {endpoint}: {exc}")
+            return
+
+        if not active:
+            status = f"Nenhum MySQL respondendo em {endpoint}."
+        elif not _confirm_mysql_shutdown(self, port, "Nenhum backup será iniciado por esta ação."):
+            status = f"MySQL em {endpoint} mantido em execução."
+        elif (password := _ask_mysql_password(self)) is None:
+            status = f"Parada cancelada. O MySQL em {endpoint} não foi encerrado."
+        else:
+            def work(log: Log) -> None:
+                nonlocal password
+                try:
+                    shutdown_mysql(root, port, password, log)
+                finally:
+                    password = None
+
+            self._start(f"Encerrando o MySQL em {endpoint}…", f"MySQL em {endpoint} encerrado.", work)
+            return
+
+        self.status_var.set(status)
+        self._log(status)
+
     def _backup(self) -> None:
         if (config := self._apply_settings()) is None:
             return
@@ -275,18 +332,12 @@ class BackupApp(ctk.CTk):
             active = False
 
         password = None
-        if active and messagebox.askyesno(
-            "MySQL ativo",
-            f"Há um MySQL ativo em {HOST}, na porta {port}. Deseja encerrá-lo temporariamente?\n\n"
+        if active and _confirm_mysql_shutdown(
+            self, port,
             "O script do pack iniciará o MySQL necessário para o dump. Se escolher Não, "
             "o backup será tentado com o MySQL atual ainda em execução.",
-            parent=self, icon="warning", default="no",
         ):
-            password = simpledialog.askstring(
-                "Senha do MySQL",
-                "Informe a senha do usuário root do MySQL ativo.\nSe o root não tiver senha, deixe em branco.",
-                parent=self, show="*",
-            )
+            password = _ask_mysql_password(self)
             if password is None:
                 status = "Backup cancelado. O MySQL não foi encerrado."
                 self.status_var.set(status)
@@ -332,7 +383,7 @@ class BackupApp(ctk.CTk):
 
         self._start("Restauração em execução…", "Restauração concluída.", work)
 
-    def _start(self, status: str, success: str, action: Callable[[Log], list[BackupEntry]]) -> None:
+    def _start(self, status: str, success: str, action: Callable[[Log], list[BackupEntry] | None]) -> None:
         self._set_busy(True)
         self._log(status)
         self.status_var.set(status)
@@ -366,7 +417,8 @@ class BackupApp(ctk.CTk):
                 self._set_busy(False)
             elif event == "done":
                 status, entries = payload
-                self._show_entries(entries)
+                if entries is not None:
+                    self._show_entries(entries)
                 self.status_var.set(status)
                 self._log(status)
                 self._set_busy(False)

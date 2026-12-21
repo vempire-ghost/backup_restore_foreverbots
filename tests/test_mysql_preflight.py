@@ -3,7 +3,9 @@ import subprocess
 import sys
 import unittest
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
@@ -200,3 +202,106 @@ class BackupUiTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "porta ocupada"):
             self.start_backup()(self.log)
         self.backup.assert_not_called()
+
+
+class ManualMySqlUiTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.ini = self.root / "config" / "my.ini"
+        self.ini.parent.mkdir()
+        self.ini.write_text("[mysqld]\nport=4412\n", encoding="utf-8")
+        self.button = Mock()
+        self.gui = Mock(busy=False, events=Queue(), controls=[self.button])
+        self.gui.root_var.get.return_value = str(self.root)
+        self.gui.dest_var.get.return_value = ""
+        for method in ("_check_mysql", "_start", "_set_busy", "_drain_events", "_error"):
+            setattr(self.gui, method, partial(getattr(ui.BackupApp, method), self.gui))
+        self.probe = self.enterContext(patch.object(ui, "mysql_is_active", return_value=True))
+        self.confirm = self.enterContext(patch.object(ui.messagebox, "askyesno", return_value=True))
+        self.password = self.enterContext(patch.object(ui.simpledialog, "askstring", return_value=""))
+        self.shutdown = self.enterContext(patch.object(ui, "shutdown_mysql"))
+        self.backup = self.enterContext(patch.object(ui, "run_backup"))
+        self.scan = self.enterContext(patch.object(ui, "scan_backups"))
+        self.thread = self.enterContext(patch.object(ui, "Thread"))
+
+    def tearDown(self):
+        self.backup.assert_not_called()
+        self.scan.assert_not_called()
+        self.gui._apply_settings.assert_not_called()
+        self.gui.dest_var.get.assert_not_called()
+        self.gui._show_entries.assert_not_called()
+
+    def assert_status(self, text):
+        self.assertIn(text, self.gui.status_var.set.call_args.args[0])
+
+    def assert_no_shutdown(self):
+        self.thread.assert_not_called()
+        self.shutdown.assert_not_called()
+
+    def test_inactive_mysql_reports_endpoint_without_dialogs(self):
+        self.probe.return_value = False
+        self.gui._check_mysql()
+        self.probe.assert_called_once_with(4412)
+        self.confirm.assert_not_called()
+        self.password.assert_not_called()
+        self.assert_no_shutdown()
+        status = "Nenhum MySQL respondendo em 127.0.0.1:4412."
+        self.assert_status(status)
+        self.gui._log.assert_called_once_with(status)
+
+    def test_declining_leaves_mysql_running(self):
+        self.confirm.return_value = False
+        self.gui._check_mysql()
+        self.assertIn("4412", self.confirm.call_args.args[1])
+        self.assertIn("Nenhum backup será iniciado", self.confirm.call_args.args[1])
+        self.password.assert_not_called()
+        self.assert_no_shutdown()
+        self.assert_status("mantido em execução")
+
+    def test_canceling_password_does_not_shut_down_mysql(self):
+        self.password.return_value = None
+        self.gui._check_mysql()
+        self.assert_no_shutdown()
+        self.assert_status("Parada cancelada")
+
+    def test_confirming_with_blank_password_stops_mysql_in_worker(self):
+        self.gui._check_mysql()
+        self.password.assert_called_once()
+        self.assertEqual(self.password.call_args.kwargs["show"], "*")
+        self.thread.return_value.start.assert_called_once()
+        self.shutdown.assert_not_called()
+        self.assertTrue(self.gui.busy)
+        self.button.configure.assert_called_once_with(state="disabled")
+        self.thread.call_args.kwargs["target"]()
+        self.shutdown.assert_called_once()
+        self.assertEqual(self.shutdown.call_args.args[:3], (self.root, 4412, ""))
+        self.gui._drain_events()
+        self.assertFalse(self.gui.busy)
+        self.button.configure.assert_called_with(state="normal")
+        self.assert_status("MySQL em 127.0.0.1:4412 encerrado.")
+
+    def test_shutdown_error_is_reported_and_controls_are_reenabled(self):
+        self.shutdown.side_effect = RuntimeError("porta ocupada")
+        self.gui._check_mysql()
+        self.thread.call_args.kwargs["target"]()
+        self.gui._drain_events()
+        self.gui._log.assert_called_with("Erro: porta ocupada")
+        self.assert_status("Erro.")
+        self.button.configure.assert_called_with(state="normal")
+
+    def test_invalid_root_is_reported_without_probing(self):
+        self.gui.root_var.get.return_value = str(self.root / "missing")
+        self.gui._check_mysql()
+        self.assertIn("Pasta ForeverBots não encontrada", self.gui._log.call_args.args[0])
+        self.probe.assert_not_called()
+        self.confirm.assert_not_called()
+        self.assert_no_shutdown()
+
+    def test_missing_mysql_config_is_reported_without_probing_default_port(self):
+        self.ini.unlink()
+        self.gui._check_mysql()
+        self.assertIn("Configuração do MySQL não encontrada", self.gui._log.call_args.args[0])
+        self.assertIn("my.ini", self.gui._log.call_args.args[0])
+        self.probe.assert_not_called()
+        self.confirm.assert_not_called()
+        self.assert_no_shutdown()

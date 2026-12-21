@@ -12,10 +12,13 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 3307
 
 
-def read_mysql_port(root: Path) -> int:
+def read_mysql_port(root: Path, *, require_config: bool = False) -> int:
+    path = root / "config" / "my.ini"
     try:
-        ini = (root / "config" / "my.ini").read_text(encoding="utf-8-sig", errors="replace")
+        ini = path.read_text(encoding="utf-8-sig", errors="replace")
     except FileNotFoundError:
+        if require_config:
+            raise FileNotFoundError(f"Configuração do MySQL não encontrada: {path}. Verifique a pasta ForeverBots.") from None
         return DEFAULT_PORT
     # Mesma regra do Get-OurMySqlPort: primeira diretiva port no arquivo do pack.
     match = re.search(r"^\s*port\s*=\s*([0-9]+)", ini, re.MULTILINE | re.IGNORECASE)
@@ -127,4 +130,4 @@ def shutdown_mysql(root: Path, port: int, password: str, log: Log) -> None:
                            f"tem permissão SHUTDOWN no MySQL da porta {port}.")
     log(f"Aguardando a liberação da porta {port}…")
     wait_for_port_release(port)
-    log(f"Porta {port} liberada. Iniciando o backup.")
+    log(f"Porta {port} liberada.")
