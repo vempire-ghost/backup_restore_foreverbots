@@ -11,9 +11,10 @@ from queue import Queue
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
-from app import mysql, ui
-from app.config import Config
+from app import mysql, ui, windows_process
+from app.config import BETA, CORE, Config, Profile
 from app.process import run_command
+from app.mysql import MysqlIdentity
 
 
 class MySqlTests(unittest.TestCase):
@@ -205,95 +206,285 @@ password=" secret\\\"'#;\n\r\t\b "
             run_command([sys.executable, "-c", "import time; time.sleep(60)"], self.root, Mock(), timeout=0.2)
 
 
-class BackupUiTests(unittest.TestCase):
+class WindowsProcessTests(unittest.TestCase):
     def setUp(self):
-        self.gui = Mock()
-        self.config = Config(active_profile="forevercore")
-        self.gui._apply_settings.return_value = self.config
-        self.root = Path("pack")
-        self.enterContext(patch.object(ui, "validate_backup_paths", return_value=(self.root, None, None)))
-        self.enterContext(patch.object(ui, "read_mysql_port", return_value=4412))
-        self.probe = self.enterContext(patch.object(ui, "mysql_is_active", return_value=True))
+        self.kernel = self.enterContext(patch.object(windows_process, "_kernel32")).return_value
+        self.last_error = self.enterContext(patch.object(ctypes, "get_last_error", create=True))
+        self.enterContext(patch.object(ctypes, "WinError", side_effect=lambda code: OSError(code), create=True))
+
+    def test_process_image_queries_pid_and_closes_handle_on_success_or_failure(self):
+        image = r"C:\Packs\Beta\mysql\bin\mysqld.exe"
+        self.kernel.OpenProcess.return_value = 147
+
+        def query(handle, flags, buffer, size):
+            self.assertEqual((handle, flags), (147, 0))
+            self.assertGreater(size._obj.value, len(image))
+            buffer.value = image
+            return True
+
+        self.kernel.QueryFullProcessImageNameW.side_effect = query
+        self.assertEqual(windows_process.process_image(456), image)
+        self.kernel.OpenProcess.assert_called_once_with(0x1000, False, 456)
+        self.kernel.CloseHandle.assert_called_once_with(147)
+
+        self.kernel.QueryFullProcessImageNameW.side_effect = None
+        self.kernel.QueryFullProcessImageNameW.return_value = False
+        self.last_error.return_value = 5
+        with self.assertRaisesRegex(OSError, "5"):
+            windows_process.process_image(456)
+        self.assertEqual(self.kernel.CloseHandle.call_args_list, [call(147), call(147)])
+
+    def test_process_snapshot_collects_both_game_names_and_propagates_errors(self):
+        self.kernel.CreateToolhelp32Snapshot.return_value = 369
+
+        def reader(rows):
+            rows = iter(rows)
+
+            def read(handle, entry):
+                self.assertEqual(handle, 369)
+                row = next(rows, None)
+                if row is None:
+                    return False
+                entry._obj.th32ProcessID, entry._obj.szExeFile = row
+                return True
+            return read
+
+        self.kernel.Process32FirstW.side_effect = reader([(123, "WorldServer.EXE")])
+        self.kernel.Process32NextW.side_effect = reader([(456, "bnetserver.exe"), (789, "mysqld.exe")])
+        self.last_error.return_value = 18
+        self.assertEqual(windows_process.gameplay_processes(), [(123, "worldserver"), (456, "bnetserver")])
+        self.kernel.CloseHandle.assert_called_once_with(369)
+
+        self.kernel.Process32FirstW.side_effect = reader([(123, "WorldServer.EXE")])
+        self.last_error.return_value = 5
+        with self.assertRaisesRegex(OSError, "5"):
+            windows_process.gameplay_processes()
+        self.assertEqual(self.kernel.CloseHandle.call_args_list, [call(369), call(369)])
+
+
+class PackFixture(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.roots = {CORE: folder / "Pack A", BETA: folder / "Pack B"}
+        self.images = {}
+        for pack, root in self.roots.items():
+            self.images[pack] = root / "mysql" / "bin" / "mysqld.exe"
+            self.images[pack].parent.mkdir(parents=True)
+            self.images[pack].touch()
+            (root / "config").mkdir()
+            (root / "config" / "my.ini").write_text(
+                "[mysqld]\nport=4412\n[client]\nport=4412\nhost=127.0.0.1\n", encoding="utf-8")
+            (root / "repack").mkdir()
+            (root / "repack" / "Stop-WoWForever.ps1").touch()
+            (root / "worldserver.exe").touch()
+        self.root, self.source = self.roots[CORE], self.roots[BETA]
+        self.config = Config(forevercore=Profile(str(self.root)), tortoisebots=Profile(str(self.source)))
+        self.core = MysqlIdentity(CORE, frozenset({123}))
+        self.beta = MysqlIdentity(BETA, frozenset({456}))
+        self.free = MysqlIdentity("none")
+        self.unknown = MysqlIdentity("unknown", detail="Acesso negado ao PID 456.")
+
+
+class IdentityTests(PackFixture):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(mysql.sys, "platform", "win32"))
+        self.listeners = self.enterContext(patch.object(mysql, "_windows_listener_pids", return_value={123}))
+        self.image = self.enterContext(patch.object(mysql, "process_image", return_value=str(self.images[CORE])))
+        self.probe = self.enterContext(patch.object(mysql, "mysql_is_active", return_value=True))
+
+    def identify(self):
+        return mysql.identify_mysql(self.config, 4412)
+
+    def test_core_and_beta_paths_identify_configured_profiles(self):
+        self.assertEqual(self.identify(), self.core)
+        self.listeners.return_value = {456}
+        self.image.return_value = str(self.images[BETA])
+        self.assertEqual(self.identify(), self.beta)
+
+    def test_multiple_listeners_of_one_family_are_allowed(self):
+        self.listeners.return_value = {123, 789}
+        self.assertEqual(self.identify(), MysqlIdentity(CORE, frozenset({123, 789})))
+
+    def test_no_listeners_skips_image_and_handshake(self):
+        self.listeners.return_value = set()
+        self.assertEqual(self.identify(), self.free)
+        self.image.assert_not_called()
+        self.probe.assert_not_called()
+        self.listeners.assert_called_once_with(4412)
+
+    def test_foreign_inaccessible_and_mixed_listeners_are_unknown(self):
+        foreign = self.root.parent / "Foreign" / "mysqld.exe"
+        foreign.parent.mkdir()
+        foreign.touch()
+        for images, detail in (([str(foreign)], "PID 123"), ([PermissionError("negado")], "negado"),
+                               ([str(self.images[CORE]), str(self.images[BETA])], "perfis diferentes")):
+            with self.subTest(images=images):
+                self.listeners.return_value = {123, 456} if len(images) == 2 else {123}
+                self.image.side_effect = images
+                identity = self.identify()
+                self.assertEqual(identity.owner, "unknown")
+                self.assertIn(detail, identity.detail)
+
+    def test_api_handshake_or_listener_change_fails_closed(self):
+        self.listeners.side_effect = OSError("falha na tabela")
+        self.assertIn("falha na tabela", self.identify().detail)
+        self.listeners.side_effect = None
+        self.probe.return_value = False
+        self.assertIn("protocolo MySQL", self.identify().detail)
+        self.probe.side_effect = TimeoutError
+        self.assertEqual(self.identify().owner, "unknown")
+        self.probe.side_effect = None
+        self.probe.return_value = True
+        self.listeners.side_effect = [{123}, {456}]
+        self.assertIn("mudaram", self.identify().detail)
+
+
+class ActionFixture(PackFixture):
+    def setUp(self):
+        super().setUp()
+        self.identity = self.enterContext(patch.object(ui, "identify_mysql", return_value=self.beta))
+        self.recheck = self.enterContext(patch.object(mysql, "identify_mysql", return_value=self.beta))
         self.confirm = self.enterContext(patch.object(ui.messagebox, "askyesno", return_value=True))
-        self.password = self.enterContext(patch.object(ui.simpledialog, "askstring", return_value=""))
-        self.shutdown = self.enterContext(patch.object(ui, "shutdown_mysql"))
+        self.list_games = self.enterContext(patch.object(mysql, "gameplay_processes", return_value=[(789, "worldserver")]))
+        self.image = self.enterContext(patch.object(mysql, "process_image", return_value=str(self.source / "worldserver.exe")))
+        self.script = self.enterContext(patch.object(mysql, "run_pack_script"))
+        self.release = self.enterContext(patch.object(mysql, "wait_for_port_release"))
+        self.shutdown = self.enterContext(patch.object(mysql, "shutdown_mysql"))
+        self.addCleanup(self.shutdown.assert_not_called)
         self.backup = self.enterContext(patch.object(ui, "run_backup"))
-        self.enterContext(patch.object(ui, "scan_backups"))
+        self.scan = self.enterContext(patch.object(ui, "scan_backups"))
+
+
+class BackupUiTests(ActionFixture):
+    def setUp(self):
+        super().setUp()
+        self.gui = Mock()
+        self.gui._apply_settings.return_value = self.config
+        self.enterContext(patch.object(ui, "validate_backup_paths", return_value=(self.root, None, None)))
         self.log = Mock()
 
     def start_backup(self):
         ui.BackupApp._backup(self.gui)
-        self.shutdown.assert_not_called()
+        self.script.assert_not_called()
         self.backup.assert_not_called()
         self.gui._start.assert_called_once()
         return self.gui._start.call_args.args[2]
 
     def test_inactive_mysql_runs_backup_without_dialogs(self):
-        self.probe.return_value = False
+        self.identity.return_value = self.free
         self.start_backup()(self.log)
         self.confirm.assert_not_called()
-        self.password.assert_not_called()
-        self.shutdown.assert_not_called()
+        self.script.assert_not_called()
         self.backup.assert_called_once_with(self.config, self.log)
 
-    def test_declining_shutdown_runs_backup_unchanged(self):
+    def test_same_profile_reuses_mysql_without_prompt_or_stop(self):
+        self.identity.return_value = self.core
+        self.start_backup()(self.log)
+        self.confirm.assert_not_called()
+        self.script.assert_not_called()
+        self.list_games.assert_not_called()
+        self.assertIn("Reutilizando o MySQL de ForeverCore", self.log.call_args.args[0])
+        self.backup.assert_called_once_with(self.config, self.log)
+
+    def test_declining_other_profile_stop_cancels_backup(self):
         self.confirm.return_value = False
-        self.start_backup()(self.log)
-        self.confirm.assert_called_once()
-        self.password.assert_not_called()
-        self.shutdown.assert_not_called()
-        self.backup.assert_called_once_with(self.config, self.log)
-
-    def test_inconclusive_probe_logs_warning_without_trying_shutdown(self):
-        self.probe.side_effect = TimeoutError
-        self.start_backup()(self.log)
-        self.gui._log.assert_called_once()
-        self.confirm.assert_not_called()
-        self.shutdown.assert_not_called()
-        self.backup.assert_called_once_with(self.config, self.log)
-
-    def test_canceling_password_does_not_start_worker(self):
-        self.password.return_value = None
         ui.BackupApp._backup(self.gui)
+        self.confirm.assert_called_once()
         self.gui._start.assert_not_called()
-        self.shutdown.assert_not_called()
+        self.script.assert_not_called()
         self.backup.assert_not_called()
 
-    def test_confirming_runs_shutdown_before_backup(self):
+    def test_confirming_stops_owner_and_releases_port_before_target_backup(self):
+        self.identity.side_effect = [self.beta, self.free]
         order = Mock()
-        order.attach_mock(self.shutdown, "shutdown")
+        order.attach_mock(self.list_games, "list_games")
+        order.attach_mock(self.recheck, "recheck")
+        order.attach_mock(self.script, "script")
+        order.attach_mock(self.release, "release")
         order.attach_mock(self.backup, "backup")
         self.start_backup()(self.log)
-        self.password.assert_called_once()
-        self.assertEqual(self.password.call_args.kwargs["show"], "*")
-        self.assertEqual(order.mock_calls, [call.shutdown(self.root, 4412, "", self.log),
-                                           call.backup(self.config, self.log)])
+        self.assertEqual([item[0] for item in order.mock_calls], ["list_games", "recheck", "script", "release", "backup"])
+        self.assertEqual(self.script.call_args.args, (self.source, self.source / "repack" / "Stop-WoWForever.ps1", self.log))
+        self.assertGreater(self.script.call_args.kwargs["timeout"], 600)
+        self.release.assert_called_once_with(4412)
+        self.backup.assert_called_once_with(self.config, self.log)
+        warning = self.confirm.call_args.args[1]
+        for text in ("TortoiseBots beta", "ForeverCore", str(self.source), str(self.root), "personagens", "forçar", "BotChat"):
+            self.assertIn(text, warning)
+        self.assertEqual(self.confirm.call_args.kwargs["default"], "no")
 
-    def test_shutdown_or_wait_failure_blocks_backup(self):
-        self.shutdown.side_effect = RuntimeError("porta ocupada")
+    def test_foreign_or_unresolved_gameplay_blocks_stop_and_backup(self):
+        work = self.start_backup()
+        (self.root / "bnetserver.exe").touch()
+        self.list_games.return_value = [(789, "worldserver"), (987, "bnetserver")]
+        for image in (str(self.root / "bnetserver.exe"), PermissionError("negado")):
+            self.image.side_effect = [str(self.source / "worldserver.exe"), image]
+            with self.subTest(image=image), self.assertRaisesRegex(RuntimeError, "bnetserver.*pare .*manualmente"):
+                work(self.log)
+        self.script.assert_not_called()
+        self.release.assert_not_called()
+        self.backup.assert_not_called()
+
+    def test_unknown_owner_blocks_backup_without_confirmation(self):
+        self.identity.return_value = self.unknown
+        ui.BackupApp._backup(self.gui)
+        self.gui._error.assert_called_once()
+        self.assertIn("pelo próprio pack ou serviço", self.gui._error.call_args.args[0])
+        self.confirm.assert_not_called()
+        self.gui._start.assert_not_called()
+        self.script.assert_not_called()
+        self.backup.assert_not_called()
+
+    def test_changed_pid_after_confirmation_blocks_stop_and_backup(self):
+        self.recheck.return_value = MysqlIdentity(BETA, frozenset({999}))
+        with self.assertRaisesRegex(RuntimeError, "PIDs da porta 4412 mudaram"):
+            self.start_backup()(self.log)
+        self.script.assert_not_called()
+        self.backup.assert_not_called()
+
+    def test_source_mysqladmin_endpoint_must_match_before_stop(self):
+        with (self.source / "config" / "my.ini").open("a", encoding="utf-8") as stream:
+            stream.write("[mysqladmin]\nport=3306\n")
+        with self.assertRaisesRegex(RuntimeError, "Opção port do mysqladmin diverge"):
+            self.start_backup()(self.log)
+        self.script.assert_not_called()
+        self.backup.assert_not_called()
+
+    def test_stop_error_or_timeout_blocks_backup_without_waiting(self):
+        work = self.start_backup()
+        for error, detail in ((RuntimeError("falha do script"), "falha do script"),
+                              (subprocess.TimeoutExpired("powershell", 960), "tempo limite")):
+            self.script.side_effect = error
+            with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, detail):
+                work(self.log)
+        self.release.assert_not_called()
+        self.backup.assert_not_called()
+
+    def test_port_not_released_blocks_backup(self):
+        self.release.side_effect = RuntimeError("porta ocupada")
         with self.assertRaisesRegex(RuntimeError, "porta ocupada"):
             self.start_backup()(self.log)
         self.backup.assert_not_called()
 
+    def test_listener_appearing_after_initial_check_blocks_backup(self):
+        self.identity.side_effect = [self.free, self.beta]
+        with self.assertRaisesRegex(RuntimeError, "listeners da porta 4412 mudaram"):
+            self.start_backup()(self.log)
+        self.script.assert_not_called()
+        self.backup.assert_not_called()
 
-class ManualMySqlUiTests(unittest.TestCase):
+
+class ManualMySqlUiTests(ActionFixture):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        super().setUp()
         self.ini = self.root / "config" / "my.ini"
-        self.ini.parent.mkdir()
-        self.ini.write_text("[mysqld]\nport=4412\n", encoding="utf-8")
         self.button = Mock()
-        self.gui = Mock(busy=False, events=Queue(), controls=[self.button])
+        self.gui = Mock(busy=False, events=Queue(), controls=[self.button], config=self.config)
         self.gui.root_var.get.return_value = str(self.root)
         self.gui.dest_var.get.return_value = ""
         for method in ("_check_mysql", "_start", "_set_busy", "_drain_events", "_error"):
             setattr(self.gui, method, partial(getattr(ui.BackupApp, method), self.gui))
-        self.probe = self.enterContext(patch.object(ui, "mysql_is_active", return_value=True))
-        self.confirm = self.enterContext(patch.object(ui.messagebox, "askyesno", return_value=True))
-        self.password = self.enterContext(patch.object(ui.simpledialog, "askstring", return_value=""))
-        self.shutdown = self.enterContext(patch.object(ui, "shutdown_mysql"))
-        self.backup = self.enterContext(patch.object(ui, "run_backup"))
-        self.scan = self.enterContext(patch.object(ui, "scan_backups"))
         self.thread = self.enterContext(patch.object(ui, "Thread"))
 
     def tearDown(self):
@@ -306,18 +497,17 @@ class ManualMySqlUiTests(unittest.TestCase):
     def assert_status(self, text):
         self.assertIn(text, self.gui.status_var.set.call_args.args[0])
 
-    def assert_no_shutdown(self):
+    def assert_no_stop(self):
         self.thread.assert_not_called()
-        self.shutdown.assert_not_called()
+        self.script.assert_not_called()
 
     def test_inactive_mysql_reports_endpoint_without_dialogs(self):
-        self.probe.return_value = False
+        self.identity.return_value = self.free
         self.gui._check_mysql()
-        self.probe.assert_called_once_with(4412)
+        self.identity.assert_called_once_with(self.config, 4412)
         self.confirm.assert_not_called()
-        self.password.assert_not_called()
-        self.assert_no_shutdown()
-        status = "Nenhum MySQL respondendo em 127.0.0.1:4412."
+        self.assert_no_stop()
+        status = "Nenhum listener MySQL em 127.0.0.1:4412."
         self.assert_status(status)
         self.gui._log.assert_called_once_with(status)
 
@@ -326,38 +516,39 @@ class ManualMySqlUiTests(unittest.TestCase):
         self.gui._check_mysql()
         self.assertIn("4412", self.confirm.call_args.args[1])
         self.assertIn("Nenhum backup será iniciado", self.confirm.call_args.args[1])
-        self.password.assert_not_called()
-        self.assert_no_shutdown()
+        self.assert_no_stop()
         self.assert_status("mantido em execução")
 
-    def test_canceling_password_does_not_shut_down_mysql(self):
-        self.password.return_value = None
+    def test_unknown_owner_only_reports_identity(self):
+        self.identity.return_value = self.unknown
         self.gui._check_mysql()
-        self.assert_no_shutdown()
-        self.assert_status("Parada cancelada")
+        self.confirm.assert_not_called()
+        self.assert_no_stop()
+        self.assert_status("não confirmada")
 
-    def test_confirming_with_blank_password_stops_mysql_in_worker(self):
+    def test_confirming_stops_named_owner_in_worker_not_selected_pack(self):
         self.gui._check_mysql()
-        self.password.assert_called_once()
-        self.assertEqual(self.password.call_args.kwargs["show"], "*")
+        self.assertIn("TortoiseBots beta", self.confirm.call_args.args[1])
+        self.assertIn("encerrar o jogo", self.confirm.call_args.args[1])
         self.thread.return_value.start.assert_called_once()
-        self.shutdown.assert_not_called()
+        self.script.assert_not_called()
         self.assertTrue(self.gui.busy)
         self.button.configure.assert_called_once_with(state="disabled")
         self.thread.call_args.kwargs["target"]()
-        self.shutdown.assert_called_once()
-        self.assertEqual(self.shutdown.call_args.args[:3], (self.root, 4412, ""))
+        self.script.assert_called_once()
+        self.assertEqual(self.script.call_args.args[:2], (self.source, self.source / "repack" / "Stop-WoWForever.ps1"))
+        self.release.assert_called_once_with(4412)
         self.gui._drain_events()
         self.assertFalse(self.gui.busy)
         self.button.configure.assert_called_with(state="normal")
-        self.assert_status("MySQL em 127.0.0.1:4412 encerrado.")
+        self.assert_status("Parada de TortoiseBots beta concluída; porta 4412 liberada.")
 
-    def test_shutdown_error_is_reported_and_controls_are_reenabled(self):
-        self.shutdown.side_effect = RuntimeError("porta ocupada")
+    def test_stop_error_is_reported_and_controls_are_reenabled(self):
+        self.release.side_effect = RuntimeError("porta ocupada")
         self.gui._check_mysql()
         self.thread.call_args.kwargs["target"]()
         self.gui._drain_events()
-        self.gui._log.assert_called_with("Erro: porta ocupada")
+        self.assertIn("Erro: porta ocupada", self.gui._log.call_args.args[0])
         self.assert_status("Erro.")
         self.button.configure.assert_called_with(state="normal")
 
@@ -365,15 +556,15 @@ class ManualMySqlUiTests(unittest.TestCase):
         self.gui.root_var.get.return_value = str(self.root / "missing")
         self.gui._check_mysql()
         self.assertIn("Pasta ForeverBots não encontrada", self.gui._log.call_args.args[0])
-        self.probe.assert_not_called()
+        self.identity.assert_not_called()
         self.confirm.assert_not_called()
-        self.assert_no_shutdown()
+        self.assert_no_stop()
 
     def test_missing_mysql_config_is_reported_without_probing_default_port(self):
         self.ini.unlink()
         self.gui._check_mysql()
         self.assertIn("Configuração do MySQL não encontrada", self.gui._log.call_args.args[0])
         self.assertIn("my.ini", self.gui._log.call_args.args[0])
-        self.probe.assert_not_called()
+        self.identity.assert_not_called()
         self.confirm.assert_not_called()
-        self.assert_no_shutdown()
+        self.assert_no_stop()

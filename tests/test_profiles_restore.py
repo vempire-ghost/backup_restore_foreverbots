@@ -126,16 +126,30 @@ class BackupTests(ProfilesTestCase):
 
 
 class RestoreTests(ProfilesTestCase):
-    def test_scan_keeps_profiles_and_explicit_copies_with_same_name(self):
+    def test_scan_groups_matching_copies_but_keeps_same_name_in_other_profile(self):
         core_local = self.backup_folder(self.core / "backups")
         core_remote = self.backup_folder(self.core_dest)
         beta_remote = self.backup_folder(self.beta_dest, pack=BETA)
-        entries = {e.source_path: e for e in restore.scan_backups(self.config, self.log)}
-        self.assertEqual(set(entries), {core_local, core_remote, beta_remote})
-        self.assertEqual((entries[core_local].source_pack, entries[core_local].origin), (CORE, "Local"))
-        self.assertEqual((entries[core_remote].source_pack, entries[core_remote].origin), (CORE, "OneDrive"))
-        self.assertEqual(entries[beta_remote].source_pack, BETA)
-        self.assertEqual(entries[beta_remote].databases, DATABASES)
+        entries = restore.scan_backups(self.config, self.log)
+        self.assertCountEqual([e.location_pack for e in entries], [CORE, BETA])
+        by_pack = {e.location_pack: e for e in entries}
+        core, beta = by_pack[CORE], by_pack[BETA]
+        self.assertEqual((core.location_pack, core.source_pack, core.origin), (CORE, CORE, "Ambos"))
+        self.assertEqual((core.source_path, core.local_path, core.remote_path), (core_local, core_local, core_remote))
+        self.assertEqual(core.databases, DATABASES)
+        self.assertEqual((beta.location_pack, beta.source_pack, beta.origin), (BETA, BETA, "OneDrive"))
+        self.assertIsNone(beta.local_path)
+        self.assertEqual(beta.remote_path, beta_remote)
+
+    def test_scan_does_not_group_unknown_origins_even_with_matching_dumps(self):
+        local = self.backup_folder(self.core / "backups", pack=BETA)
+        remote = self.backup_folder(self.core_dest)
+        (remote / MANIFEST).write_text("{", encoding="utf-8")
+
+        entries = restore.scan_backups(self.config, self.log)
+        self.assertCountEqual([(e.source_path, e.source_pack, e.origin) for e in entries],
+                              [(local, None, "Local"), (remote, None, "OneDrive")])
+        self.assertEqual(sum("origem desconhecida" in call.args[0] for call in self.log.call_args_list), 2)
 
     def test_invalid_or_contradictory_manifest_cannot_restore_full(self):
         self.pack_script(self.core, "restore-backup.ps1")
@@ -167,31 +181,37 @@ class RestoreTests(ProfilesTestCase):
     def test_restore_rejects_a_path_outside_the_profile(self):
         folder = self.backup_folder(self.core_dest)
         other = self.backup_folder(self.base / "unconfigured")
-        entry = replace(self.entry_for(folder), source_path=other)
+        entry = replace(self.entry_for(folder), remote_path=other)
         with patch.object(restore, "run_pack_script") as run:
             with self.assertRaisesRegex(ValueError, "pasta de backup válida"):
                 restore.run_restore(self.config, entry, self.log)
             run.assert_not_called()
 
-    def test_same_pack_local_uses_stock_script_with_playerbot_and_config(self):
+    def test_same_pack_grouped_uses_local_with_playerbot_and_config_without_copy(self):
         script = self.pack_script(self.core, "restore-backup.ps1")
         folder = self.backup_folder(self.core / "backups")
+        self.backup_folder(self.core_dest, pack=CORE)
         entry = self.entry_for(folder)
+        self.assertEqual(entry.origin, "Ambos")
 
         def pack(root, actual_script, log, *args):
             self.assertEqual((root, actual_script, args), (self.core, script, ("-Backup", folder.name, "-Yes")))
             self.assertTrue((root / "backups" / args[1] / "playerbot.sql.gz").is_file())
             self.assertTrue((root / "backups" / args[1] / LOCAL_CONFIG).is_file())
 
-        with patch.object(restore, "run_pack_script", side_effect=pack) as run:
+        with (patch.object(restore, "run_pack_script", side_effect=pack) as run,
+              patch.object(restore.shutil, "copytree") as copytree):
             restore.run_restore(self.config, entry, self.log)
             run.assert_called_once()
+            copytree.assert_not_called()
 
-    def test_remote_full_stages_selected_copy_even_if_a_local_copy_has_same_name(self):
+    def test_different_dumps_stay_separate_and_full_restore_stages_selected_remote(self):
         self.pack_script(self.core, "restore-backup.ps1")
-        local_copy = self.backup_folder(self.core / "backups")
+        local_copy = self.backup_folder(self.core / "backups", databases=("auth", "characters"))
         remote_copy = self.backup_folder(self.core_dest, pack=CORE)
-        entry = self.entry_for(remote_copy)
+        entries = {e.source_path: e for e in restore.scan_backups(self.config, self.log)}
+        self.assertEqual({path: e.origin for path, e in entries.items()}, {local_copy: "Local", remote_copy: "OneDrive"})
+        entry = entries[remote_copy]
 
         def pack(root, script, log, flag, name, yes):
             stage = root / "backups" / name
@@ -204,6 +224,40 @@ class RestoreTests(ProfilesTestCase):
             restore.run_restore(self.config, entry, self.log)
             run.assert_called_once()
         self.assertEqual(list((self.core / "backups").iterdir()), [local_copy])
+
+    def test_grouped_full_falls_back_to_remote_if_local_disappears(self):
+        self.pack_script(self.core, "restore-backup.ps1")
+        local = self.backup_folder(self.core / "backups")
+        remote = self.backup_folder(self.core_dest, pack=CORE)
+        entry = self.entry_for(local)
+        self.assertEqual(entry.origin, "Ambos")
+        shutil.rmtree(local)
+
+        def pack(root, script, log, flag, name, yes):
+            self.assertTrue(name.startswith("pre-restore-"))
+            staged_dump = root / "backups" / name / "playerbot.sql.gz"
+            self.assertEqual(staged_dump.read_bytes(), (remote / staged_dump.name).read_bytes())
+
+        with patch.object(restore, "run_pack_script", side_effect=pack) as run:
+            restore.run_restore(self.config, entry, self.log)
+            run.assert_called_once()
+        self.assertEqual(list(local.parent.iterdir()), [])
+
+    def test_grouped_full_rejects_changed_manifest_on_either_copy(self):
+        self.pack_script(self.core, "restore-backup.ps1")
+        local = self.backup_folder(self.core / "backups", pack=CORE)
+        remote = self.backup_folder(self.core_dest, pack=CORE)
+        entry = self.entry_for(local)
+        self.assertEqual(entry.origin, "Ambos")
+        with patch.object(restore, "run_pack_script") as run:
+            (local / MANIFEST).write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Atualize a lista"):
+                restore.run_restore(self.config, entry, self.log)
+            shutil.rmtree(local)
+            (remote / MANIFEST).write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Atualize a lista"):
+                restore.run_restore(self.config, entry, self.log)
+            run.assert_not_called()
 
     def test_remote_full_failed_copy_never_calls_restore_or_leaves_partial_backup(self):
         self.pack_script(self.core, "restore-backup.ps1")
@@ -219,10 +273,12 @@ class RestoreTests(ProfilesTestCase):
             run.assert_not_called()
         self.assertEqual(list((self.core / "backups").iterdir()), [])
 
-    def test_remote_cross_stages_only_two_dumps_and_cleans_up_success_and_failure(self):
+    def test_grouped_cross_stages_only_two_local_dumps_and_cleans_up_success_and_failure(self):
         script = self.pack_script(self.beta, "restore-backup.ps1")
-        source = self.backup_folder(self.core_dest, pack=CORE)
+        source = self.backup_folder(self.core / "backups", pack=CORE)
+        self.backup_folder(self.core_dest, pack=CORE)
         entry = self.entry_for(source)
+        self.assertEqual(entry.origin, "Ambos")
         config = replace(self.config, active_profile=BETA)
         target_local = self.beta / "backups"
         for failing in (False, True):
@@ -265,7 +321,9 @@ class RestoreTests(ProfilesTestCase):
 
 class RestoreUiTests(ProfilesTestCase):
     def test_cross_confirmation_mentions_target_and_calls_only_migration(self):
-        entry = self.entry_for(self.backup_folder(self.core_dest, pack=CORE))
+        local = self.backup_folder(self.core / "backups", pack=CORE)
+        remote = self.backup_folder(self.core_dest, pack=CORE)
+        entry = self.entry_for(local)
         config = replace(self.config, active_profile=BETA)
         gui = Mock(config=config, busy=False, entries={"item": entry})
         gui.tree.selection.return_value = ("item",)
@@ -277,6 +335,8 @@ class RestoreUiTests(ProfilesTestCase):
             ui.BackupApp._restore(gui)
             title, details = confirm.call_args.args
             self.assertEqual(title, "Migrar auth + characters")
+            self.assertIn(f"Origem: ForeverCore (Ambos)\n{local}", details)
+            self.assertIn(str(remote), details)
             self.assertIn("Destino: TortoiseBots beta", details)
             self.assertIn("playerbot do destino ficará intacta", details)
             gui._start.call_args.args[2](self.log)

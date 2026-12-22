@@ -2,7 +2,7 @@ import os
 import re
 import shutil
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,12 +17,20 @@ MIGRATION_DATABASES = ("auth", "characters")
 
 @dataclass(frozen=True)
 class BackupEntry:
-    source_path: Path
     date: datetime
     location_pack: str
     source_pack: str | None
     databases: tuple[str, ...]
-    local: bool
+    local_path: Path | None = None
+    remote_path: Path | None = None
+
+    @property
+    def source_path(self) -> Path:
+        if self.local_path is not None:
+            return self.local_path
+        if self.remote_path is not None:
+            return self.remote_path
+        raise ValueError("Backup sem caminho de origem.")
 
     @property
     def name(self) -> str:
@@ -30,7 +38,9 @@ class BackupEntry:
 
     @property
     def origin(self) -> str:
-        return "Local" if self.local else "OneDrive"
+        if self.local_path is not None and self.remote_path is not None:
+            return "Ambos"
+        return "Local" if self.local_path is not None else "OneDrive"
 
     @property
     def source_label(self) -> str:
@@ -75,7 +85,8 @@ def _describe(path: Path, pack: str, local: bool, log: Log) -> BackupEntry:
     except (OSError, ValueError) as exc:
         source_pack = None
         log(f"Aviso: origem desconhecida para {path}: {exc}. Restauração completa bloqueada.")
-    return BackupEntry(path, backup_date(path), pack, source_pack, databases, local)
+    return BackupEntry(backup_date(path), pack, source_pack, databases,
+                       local_path=path if local else None, remote_path=None if local else path)
 
 
 def scan_backups(config: Config, log: Log) -> list[BackupEntry]:
@@ -83,32 +94,57 @@ def scan_backups(config: Config, log: Log) -> list[BackupEntry]:
     entries = []
     for pack in PACK_LABELS:
         profile = config.profile(pack)
+        local_indices = {}
         for local, setting in ((True, profile.root), (False, profile.backup_dest)):
             if not setting.strip():
                 continue
             folder = _source_folder(config, pack, local)
             try:
                 for path in backup_folders(folder, "pre-"):
-                    if _valid_name(path.name):
-                        entries.append(_describe(path, pack, local, log))
+                    if not _valid_name(path.name):
+                        continue
+                    entry = _describe(path, pack, local, log)
+                    if entry.source_pack is not None:
+                        key = (entry.name, entry.source_pack, entry.databases)
+                        if local:
+                            local_indices[key] = len(entries)
+                        elif key in local_indices:
+                            index = local_indices.pop(key)
+                            entries[index] = replace(entries[index], remote_path=path)
+                            continue
+                    entries.append(entry)
             except OSError as exc:
                 log(f"Aviso ao listar backups de {folder}: {exc}")
-    # Local e OneDrive são cópias selecionáveis; uma nunca substitui a outra por nome.
-    return sorted(entries, key=lambda entry: (entry.date, entry.name.casefold(), entry.local), reverse=True)
+    return sorted(entries, key=lambda entry: (entry.date, entry.name.casefold(), entry.local_path is not None),
+                  reverse=True)
 
 
 def _validated_source(config: Config, entry: BackupEntry, log: Log) -> BackupEntry:
     validate_profile_paths(config)
     if entry.location_pack not in PACK_LABELS or not _valid_name(entry.name):
         raise ValueError(f"Nome ou perfil de origem inválido: {entry.name}")
-    folder = _source_folder(config, entry.location_pack, entry.local)
-    path = entry.source_path
-    if not path.is_absolute() or path.parent != folder or not is_backup_folder(path) or path.resolve().parent != folder:
-        raise ValueError(f"A origem não é uma pasta de backup válida em {folder}: {path}")
-    current = _describe(path, entry.location_pack, entry.local, log)
-    if (current.source_pack, current.databases) != (entry.source_pack, entry.databases):
-        raise ValueError("A origem ou o conteúdo listado mudou. Atualize a lista antes de continuar.")
-    return current
+    for local, path in ((True, entry.local_path), (False, entry.remote_path)):
+        if path is None:
+            continue
+        folder = _source_folder(config, entry.location_pack, local)
+        invalid = f"A origem não é uma pasta de backup válida em {folder}: {path}"
+        if not path.is_absolute() or path.parent != folder or path.name != entry.name:
+            raise ValueError(invalid)
+        try:
+            valid_folder = is_backup_folder(path)
+        except FileNotFoundError as exc:
+            if local and entry.remote_path is not None:
+                continue
+            raise ValueError(f"A origem não está mais disponível: {path}. Atualize a lista.") from exc
+        if not valid_folder or path.resolve().parent != folder:
+            raise ValueError(invalid)
+        current = _describe(path, entry.location_pack, local, log)
+        if (current.source_pack, current.databases) != (entry.source_pack, entry.databases):
+            raise ValueError("A origem ou o conteúdo listado mudou. Atualize a lista antes de continuar.")
+        if not local and entry.local_path is not None:
+            log(f"Cópia local ausente; usando a cópia validada do OneDrive: {path}.")
+        return current
+    raise ValueError("Backup sem caminho de origem.")
 
 
 def _target(config: Config) -> tuple[Path, Path]:
@@ -135,7 +171,7 @@ def run_restore(config: Config, entry: BackupEntry, log: Log) -> None:
     root, script = _target(config)
     _validate_tree(source.source_path)
     log(f"Restauração completa de {source.source_path} para {PACK_LABELS[config.active_profile]} ({root}).")
-    if source.local:
+    if source.local_path is not None:
         run_pack_script(root, script, log, "-Backup", source.name, "-Yes")
         return
 

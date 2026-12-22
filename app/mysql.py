@@ -1,13 +1,18 @@
 import ctypes
+import ntpath
 import os
 import re
 import socket
 import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from .process import Log, run_command
+from .config import PACK_LABELS, Config, path_from_setting
+from .process import Log, run_command, run_pack_script
+from .windows_process import gameplay_processes, process_image
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 3307
@@ -123,6 +128,162 @@ def _windows_listener_pids(port: int) -> set[int]:
     for family, row_type in ((socket.AF_INET, _Tcp4ListenerRow), (socket.AF_INET6, _Tcp6ListenerRow)):
         pids.update(_listener_pids(_read_windows_listener_table(query, family), row_type, port))
     return pids
+
+
+@dataclass(frozen=True)
+class MysqlIdentity:
+    owner: str  # "none", "unknown" ou uma chave de PACK_LABELS
+    pids: frozenset[int] = frozenset()
+    detail: str = ""
+
+
+def _path_key(path: Path) -> str:
+    normalized = ntpath.normcase(str(path))
+    if normalized.startswith("\\\\?\\unc\\"):
+        return "\\\\" + normalized[8:]
+    if normalized.startswith("\\\\?\\") and ntpath.splitdrive(normalized[4:])[0].endswith(":"):
+        return normalized[4:]
+    return normalized
+
+
+def _image_key(image: str | Path) -> str:
+    path = Path(image)
+    if not path.is_absolute():
+        raise ValueError(f"Caminho de executável não absoluto: {image!r}.")
+    return _path_key(path.resolve(strict=True))
+
+
+def _below(path: str, root: str) -> bool:
+    try:
+        return path != root and ntpath.commonpath((path, root)) == root
+    except ValueError:  # unidades diferentes
+        return False
+
+
+def identify_mysql(config: Config, port: int) -> MysqlIdentity:
+    """Só atribui a porta se todos os listeners e o protocolo forem confirmados."""
+    if sys.platform != "win32":
+        return MysqlIdentity("unknown", detail="A identificação segura da porta exige Windows.")
+
+    pids = frozenset()
+    try:
+        pids = frozenset(_windows_listener_pids(port))
+        if not pids:
+            return MysqlIdentity("none")
+        expected: dict[str, set[str]] = {}
+        configured_roots = set()
+        for pack, label in PACK_LABELS.items():
+            if not (setting := config.profile(pack).root.strip()):
+                continue
+            root = path_from_setting(setting, f"da instalação {label}")
+            root_key = _path_key(root)
+            if any(root_key == other or _below(root_key, other) or _below(other, root_key)
+                   for other in configured_roots):
+                raise ValueError("As raízes configuradas dos perfis são iguais ou sobrepostas.")
+            configured_roots.add(root_key)
+            try:
+                image = _image_key(root / "mysql" / "bin" / "mysqld.exe")
+            except FileNotFoundError:
+                continue  # Instalação ausente não é candidata a dona.
+            if not _below(image, root_key):
+                raise ValueError(f"Executável MySQL de {label} fora da raiz configurada.")
+            expected.setdefault(image, set()).add(pack)
+
+        owners = set()
+        for pid in sorted(pids):
+            try:
+                image = process_image(pid)
+                matches = expected.get(_image_key(image), set())
+            except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+                raise RuntimeError(f"Imagem do PID {pid} indisponível: {exc}") from exc
+            if len(matches) != 1:
+                raise RuntimeError(f"Imagem do PID {pid} não identifica um único perfil: {image}.")
+            owners.update(matches)
+        if len(owners) != 1:
+            raise RuntimeError("A porta tem listeners de perfis diferentes.")
+        if not mysql_is_active(port):
+            raise RuntimeError(f"O protocolo MySQL não foi confirmado em {HOST}:{port}.")
+        if pids != _windows_listener_pids(port):
+            raise RuntimeError("Os listeners mudaram durante a identificação.")
+        return MysqlIdentity(owners.pop(), pids)
+    except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+        return MysqlIdentity("unknown", pids, str(exc) or type(exc).__name__)
+
+
+def _verify_gameplay_paths(root: Path) -> None:
+    root_key = _image_key(root)
+    for pid, name in gameplay_processes():
+        try:
+            image = _image_key(process_image(pid))
+        except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+            raise RuntimeError(f"Imagem de {name} (PID {pid}) indisponível: {exc}") from exc
+        if ntpath.basename(image).removesuffix(".exe") != name or not _below(image, root_key):
+            raise RuntimeError(f"{name} (PID {pid}) não pertence à instalação: {image}.")
+
+
+def _verify_stop_endpoint(root: Path, port: int) -> None:
+    # O Stop usa mysqladmin --defaults-file, sem passar host ou porta em argv.
+    # Só aceitamos as opções de transporte inequívocas do my.ini dos packs.
+    ini = (root / "config" / "my.ini").read_text(encoding="utf-8-sig")
+    group = ""
+    endpoint = set()
+    for raw in ini.splitlines():
+        line = raw.strip()
+        if line.startswith("!"):
+            raise ValueError("Includes no my.ini não permitem confirmar o destino do mysqladmin.")
+        if line.startswith("["):
+            group = line.partition("]")[0][1:]
+        elif group in {"client", "mysqladmin"} and line and not line.startswith(("#", ";")):
+            key, _, value = line.partition("=")
+            key = key.strip().replace("_", "-").removeprefix("loose-")
+            if key in {"host", "port", "protocol"}:
+                allowed = {"host": HOST, "port": str(port), "protocol": "tcp"}
+                if value.strip().casefold() != allowed[key]:
+                    raise ValueError(f"Opção {key} do mysqladmin diverge da porta local confirmada.")
+                endpoint.add(key)
+            elif key not in {"user", "password", "connect-timeout", "shutdown-timeout", "default-character-set"}:
+                raise ValueError(f"Opção não reconhecida em [{group}] do my.ini do dono.")
+    if not {"host", "port"} <= endpoint:
+        raise ValueError("O my.ini do dono não fixa host e porta locais para o mysqladmin.")
+
+
+def stop_mysql_pack(config: Config, port: int, confirmed: MysqlIdentity, log: Log) -> None:
+    owner = confirmed.owner
+    if owner not in PACK_LABELS:
+        raise RuntimeError("Parada bloqueada: nenhum perfil identificado e confirmado.")
+    label = PACK_LABELS[owner]
+    root = path_from_setting(config.profile(owner).root, f"da instalação {label}")
+    script = root / "repack" / "Stop-WoWForever.ps1"
+    try:
+        if not script.is_file() or not _below(_image_key(script), _image_key(root)):
+            raise ValueError(f"Script de parada ausente ou fora da instalação: {script}.")
+        _verify_stop_endpoint(root, port)
+        _verify_gameplay_paths(root)
+        current = identify_mysql(config, port)
+        if current != confirmed:
+            raise RuntimeError(f"A identidade ou os PIDs da porta {port} mudaram após a confirmação. "
+                               f"Estado atual: {PACK_LABELS.get(current.owner, current.owner)}. {current.detail}")
+    except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(f"Parada de {label} bloqueada: {exc} "
+                           "Verifique os processos e pare a instalação dona manualmente antes de tentar novamente.") from exc
+
+    log(f"Executando {script} para salvar os personagens e parar o pack {label}…")
+    try:
+        with TemporaryDirectory(prefix="foreverbots-stop-") as temp:
+            env = os.environ.copy()
+            env.pop("MYSQL_GROUP_SUFFIX", None)
+            env["MYSQL_TEST_LOGIN_FILE"] = str(Path(temp) / "no-login.cnf")
+            # O pack pode esperar 600 s pelo jogo, 60 s pelo bnet e até 240 s pelo MySQL.
+            run_pack_script(root, script, log, timeout=960, env=env)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"A parada de {label} excedeu o tempo limite. "
+                           "Verifique o estado do pack manualmente antes de tentar novamente.") from None
+    log(f"Conferindo se a porta {port} foi liberada…")
+    try:
+        wait_for_port_release(port)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc} Verifique o estado de {label} pelo próprio pack antes de tentar novamente.") from exc
+    log(f"Porta {port} liberada.")
 
 
 def wait_for_port_release(port: int, timeout: float = 20.0) -> None:

@@ -5,31 +5,34 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-from tkinter import StringVar, TclError, filedialog, messagebox, simpledialog, ttk
+from tkinter import StringVar, TclError, filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
 from .backup import require_script, run_backup, validate_backup_paths
 from .config import PACK_LABELS, Config, default_config, load_config, path_from_setting, save_config, validate_profile_paths
-from .mysql import HOST, mysql_is_active, read_mysql_port, shutdown_mysql
+from .mysql import HOST, MysqlIdentity, identify_mysql, read_mysql_port, stop_mysql_pack
 from .process import Log
 from .restore import BackupEntry, run_migration, run_restore, scan_backups
 
 
-def _confirm_mysql_shutdown(parent, port: int, details: str) -> bool:
+def _confirm_pack_stop(parent, port: int, config: Config, owner: str, details: str) -> bool:
     return messagebox.askyesno(
-        "MySQL ativo",
-        f"Há um MySQL ativo em {HOST}, na porta {port}. Deseja solicitar um encerramento normal?\n\n{details}",
+        "Parar instalação",
+        f"MySQL em {HOST}:{port}\nOrigem: {PACK_LABELS[owner]}\n{config.profile(owner).root}\n\n"
+        "Deseja encerrar o jogo e parar o pack inteiro da origem (worldserver, bnetserver, MySQL e BotChat, "
+        "se estiver em uso)? O Stop-WoWForever tentará salvar os personagens antes de encerrar o jogo. "
+        "Se o tempo limite for excedido, o script pode forçar a parada e os últimos minutos de jogo podem "
+        f"ser perdidos.\n\n{details}",
         parent=parent, icon="warning", default="no",
     )
 
 
-def _ask_mysql_password(parent) -> str | None:
-    return simpledialog.askstring(
-        "Senha do MySQL",
-        "Informe a senha do usuário root do MySQL ativo.\nSe o root não tiver senha, deixe em branco.",
-        parent=parent, show="*",
-    )
+def _unknown_mysql(port: int, identity: MysqlIdentity) -> str:
+    pids = f" PID(s) em escuta: {', '.join(map(str, sorted(identity.pids)))}." if identity.pids else ""
+    return (f"Identidade do MySQL em {HOST}:{port} não confirmada. {identity.detail}{pids} "
+            "Confira as raízes configuradas e, se a porta estiver ocupada, pare o processo pelo próprio "
+            "pack ou serviço antes de tentar novamente.")
 
 
 def _monitor_work_area(x: int, y: int, width: int) -> tuple[int, int, int, int] | None:
@@ -317,33 +320,26 @@ class BackupApp(ctk.CTk):
             if not root.is_dir():
                 raise ValueError(f"Pasta ForeverBots não encontrada ou inválida: {root}")
             port = read_mysql_port(root, require_config=True)
+            # Usa o caminho exibido sem depender do destino/retenção ou salvar configurações.
+            config = self.config.with_active_settings(str(root), self.config.active.backup_dest,
+                                                      self.config.active.keep_count)
         except (OSError, ValueError, RuntimeError) as exc:
             self._error(str(exc))
             return
 
         endpoint = f"{HOST}:{port}"
-        try:
-            active = mysql_is_active(port)
-        except OSError as exc:
-            self._error(f"Não foi possível confirmar se há MySQL em {endpoint}: {exc}")
-            return
-
-        if not active:
-            status = f"Nenhum MySQL respondendo em {endpoint}."
-        elif not _confirm_mysql_shutdown(self, port, "Nenhum backup será iniciado por esta ação."):
-            status = f"MySQL em {endpoint} mantido em execução."
-        elif (password := _ask_mysql_password(self)) is None:
-            status = f"Parada cancelada. O MySQL em {endpoint} não foi encerrado."
+        identity = identify_mysql(config, port)
+        if identity.owner == "none":
+            status = f"Nenhum listener MySQL em {endpoint}."
+        elif identity.owner not in PACK_LABELS:
+            status = _unknown_mysql(port, identity)
         else:
-            def work(log: Log) -> None:
-                nonlocal password
-                try:
-                    shutdown_mysql(root, port, password, log)
-                finally:
-                    password = None
-
-            self._start(f"Encerrando o MySQL em {endpoint}…", f"MySQL em {endpoint} encerrado.", work)
-            return
+            owner = PACK_LABELS[identity.owner]
+            if _confirm_pack_stop(self, port, config, identity.owner, "Nenhum backup será iniciado por esta ação."):
+                self._start(f"Parando o pack {owner}…", f"Parada de {owner} concluída; porta {port} liberada.",
+                            lambda log: stop_mysql_pack(config, port, identity, log))
+                return
+            status = f"MySQL de {owner} em {endpoint} mantido em execução."
 
         self.status_var.set(status)
         self._log(status)
@@ -358,33 +354,42 @@ class BackupApp(ctk.CTk):
             self._error(str(exc))
             return
 
-        try:
-            active = mysql_is_active(port)
-        except OSError as exc:
-            self._log(f"Aviso: não foi possível confirmar se há MySQL em {HOST}:{port}: {exc}. "
-                      "Tentando o backup sem encerrar nenhum serviço.")
-            active = False
-
-        password = None
-        if active and _confirm_mysql_shutdown(
-            self, port,
-            "O script do pack iniciará o MySQL necessário para o dump. Se escolher Não, "
-            "o backup será tentado com o MySQL atual ainda em execução.",
-        ):
-            password = _ask_mysql_password(self)
-            if password is None:
-                status = "Backup cancelado. O MySQL não foi encerrado."
+        identity = identify_mysql(config, port)
+        if identity.owner == "unknown":
+            self._error(f"Backup bloqueado. {_unknown_mysql(port, identity)}")
+            return
+        target = PACK_LABELS[config.active_profile]
+        stop_other = identity.owner in PACK_LABELS and identity.owner != config.active_profile
+        if stop_other:
+            if not _confirm_pack_stop(
+                self, port, config, identity.owner,
+                f"Destino do backup: {target}\n{root}\n\n"
+                "O backup só começa após a liberação da porta. Se escolher Não, o backup será cancelado.",
+            ):
+                status = "Backup cancelado. Nenhuma instalação foi parada."
                 self.status_var.set(status)
                 self._log(status)
                 return
 
         def work(log: Log) -> list[BackupEntry]:
-            nonlocal password
-            if password is not None:
-                try:
-                    shutdown_mysql(root, port, password, log)
-                finally:
-                    password = None
+            def verify_target_port() -> None:
+                if read_mysql_port(root) != port:
+                    raise RuntimeError("A porta configurada do destino mudou. Confirme o my.ini e tente novamente.")
+
+            verify_target_port()
+            expected = identity
+            if stop_other:
+                stop_mysql_pack(config, port, identity, log)
+                expected = MysqlIdentity("none")
+                verify_target_port()
+            current = identify_mysql(config, port)
+            if current.owner == "unknown":
+                raise RuntimeError(f"Backup bloqueado. {_unknown_mysql(port, current)}")
+            if current != expected:
+                raise RuntimeError(f"Os listeners da porta {port} mudaram. Backup bloqueado; tente novamente.")
+            if current.owner == config.active_profile:
+                log(f"Reutilizando o MySQL de {target} em {HOST}:{port} (--single-transaction); "
+                    "servidor mantido em execução.")
             run_backup(config, log)
             return scan_backups(config, log)
 
@@ -415,9 +420,12 @@ class BackupApp(ctk.CTk):
                        "da origem serão ignorados.")
             if entry.source_pack is None:
                 details += "\n\nA família da origem é desconhecida; somente a migração restrita está disponível."
+        origin = f"Origem: {entry.source_label} ({entry.origin})\n{entry.source_path}"
+        if entry.local_path is not None and entry.remote_path is not None:
+            origin += f"\nSe a cópia local não estiver mais disponível: {entry.remote_path}"
         if not messagebox.askyesno(
             action,
-            f"Origem: {entry.source_label} ({entry.origin})\n{entry.source_path}\n\n"
+            f"{origin}\n\n"
             f"Destino: {PACK_LABELS[config.active_profile]}\n{config.active.root}\n\n{details}",
             parent=self, icon="warning", default="no",
         ):

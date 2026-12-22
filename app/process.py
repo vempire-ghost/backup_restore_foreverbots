@@ -36,10 +36,11 @@ def run_command(args: list[str], cwd: Path, log: Log, *,
         return process.wait()
 
 
-def run_pack_script(root: Path, script: Path, log: Log, *args: str) -> None:
+def run_pack_script(root: Path, script: Path, log: Log, *args: str,
+                    timeout: float | None = None, env: dict[str, str] | None = None) -> None:
     code = run_command(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), *args],
-        root, log,
+        root, log, timeout=timeout, env=env,
     )
     if code != 0:
         raise RuntimeError(f"{script.name} falhou (código {code}). Consulte o log acima.")
