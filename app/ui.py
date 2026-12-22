@@ -10,6 +10,7 @@ from tkinter import StringVar, TclError, filedialog, messagebox, ttk
 import customtkinter as ctk
 
 from .backup import require_script, run_backup, validate_backup_paths
+from .backup_info import LOCAL_CONFIG
 from .config import PACK_LABELS, Config, default_config, load_config, path_from_setting, save_config, validate_profile_paths
 from .mysql import HOST, MysqlIdentity, identify_mysql, read_mysql_port, stop_mysql_pack
 from .process import Log
@@ -217,7 +218,7 @@ class BackupApp(ctk.CTk):
         self.tree = ttk.Treeview(frame, style="Backup.Treeview", columns=("name", "pack", "date", "origin", "dumps"),
                                  show="headings", selectmode="browse", height=5)
         for column, heading, width in (("name", "Nome", 205), ("pack", "Família", 114), ("date", "Data", 124),
-                                       ("origin", "Origem", 68), ("dumps", "Bases presentes", 157)):
+                                       ("origin", "Origem", 68), ("dumps", "Conteúdo", 238)):
             self.tree.heading(column, text=heading, anchor="w")
             self.tree.column(column, width=width, minwidth=width // 2, stretch=column == "name")
         self.tree.grid(row=0, column=0, sticky="nsew")
@@ -298,9 +299,10 @@ class BackupApp(ctk.CTk):
         self.tree.delete(*self.tree.get_children())
         self.entries.clear()
         for entry in entries:
+            content = entry.databases + ((LOCAL_CONFIG.name,) if entry.contains_local_config else ())
             item = self.tree.insert("", "end", values=(entry.name, entry.source_label,
                                     entry.date.strftime("%d/%m/%Y %H:%M:%S"), entry.origin,
-                                    ", ".join(entry.databases) or "—"))
+                                    ", ".join(content) or "—"))
             self.entries[item] = entry
         self._update_restore_button()
 
@@ -415,9 +417,10 @@ class BackupApp(ctk.CTk):
                        "Arquivos do servidor, configurações e version.json também serão restaurados se presentes.")
         else:
             action = "Migrar auth + characters"
-            details = ("Esta migração sobrescreverá as contas e os personagens do perfil de destino. "
-                       "A base playerbot do destino ficará intacta. Arquivos do servidor, configurações e versão "
-                       "da origem serão ignorados.")
+            details = ("Esta migração sobrescreverá as bases auth (contas) e characters (personagens) do destino. "
+                       f"Se existir no backup, o {LOCAL_CONFIG.name} substituirá o arquivo do destino. "
+                       "A base playerbot do destino ficará intacta, assim como os demais arquivos do servidor "
+                       "e version.json.")
             if entry.source_pack is None:
                 details += "\n\nA família da origem é desconhecida; somente a migração restrita está disponível."
         origin = f"Origem: {entry.source_label} ({entry.origin})\n{entry.source_path}"

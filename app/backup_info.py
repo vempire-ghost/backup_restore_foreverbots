@@ -24,6 +24,34 @@ def is_plain_file(path: Path) -> bool:
     return not is_link(info) and stat.S_ISREG(info.st_mode)
 
 
+def find_local_config(folder: Path) -> Path | None:
+    parent = folder
+    for part in LOCAL_CONFIG.parts[:-1]:
+        parent /= part
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            return None
+        if is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Caminho inválido para {LOCAL_CONFIG.name}: {parent}")
+
+    path = folder / LOCAL_CONFIG
+    if is_plain_file(path):
+        return path
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    raise ValueError(f"A configuração local não é um arquivo regular: {path}")
+
+
+def has_local_config(folder: Path) -> bool:
+    try:
+        return find_local_config(folder) is not None
+    except ValueError:
+        return False
+
+
 def available_databases(folder: Path) -> tuple[str, ...]:
     return tuple(db for db in DATABASES if is_plain_file(folder / f"{db}.sql.gz"))
 
@@ -33,7 +61,7 @@ def write_manifest(folder: Path, source_pack: str) -> None:
         "format_version": FORMAT_VERSION,
         "source_pack": source_pack,
         "databases": list(available_databases(folder)),
-        "contains_server_config": (folder / LOCAL_CONFIG).is_file(),
+        "contains_server_config": has_local_config(folder),
     }
     version = folder / "version.json"
     try:
@@ -70,6 +98,6 @@ def manifest_pack(folder: Path, databases: tuple[str, ...]) -> str | None:
     if (not isinstance(declared, list) or len(declared) != len(databases)
             or any(db not in databases for db in declared) or any(db not in declared for db in databases)):
         raise ValueError("os dumps presentes não correspondem ao manifesto")
-    if type(server_config) is not bool or server_config != (folder / LOCAL_CONFIG).is_file():
+    if type(server_config) is not bool or server_config != has_local_config(folder):
         raise ValueError("a configuração local não corresponde ao manifesto")
     return pack

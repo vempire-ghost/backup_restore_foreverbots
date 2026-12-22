@@ -1,9 +1,11 @@
 import json
 import shutil
+import stat
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app import backup, restore, ui
@@ -273,23 +275,38 @@ class RestoreTests(ProfilesTestCase):
             run.assert_not_called()
         self.assertEqual(list((self.core / "backups").iterdir()), [])
 
-    def test_grouped_cross_stages_only_two_local_dumps_and_cleans_up_success_and_failure(self):
+    def test_grouped_cross_stages_only_dumps_and_local_config_and_cleans_up_success_and_failure(self):
         script = self.pack_script(self.beta, "restore-backup.ps1")
         source = self.backup_folder(self.core / "backups", pack=CORE)
         self.backup_folder(self.core_dest, pack=CORE)
+        config_file = source / LOCAL_CONFIG
+        config_file.write_text("core local", encoding="utf-8")
+        for extra in (config_file.with_name("zz-2.conf"), config_file.with_suffix(".conf.bak"),
+                      source / "server" / "worldserver.exe"):
+            extra.touch()
+        original = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
         entry = self.entry_for(source)
         self.assertEqual(entry.origin, "Ambos")
+        self.assertTrue(entry.contains_local_config)
         config = replace(self.config, active_profile=BETA)
         target_local = self.beta / "backups"
+        relative_config = Path("server/worldserver.conf.d/zz-9-local.conf")
+        expected_files = (Path("auth.sql.gz"), Path("characters.sql.gz"), relative_config)
         for failing in (False, True):
             with self.subTest(failing=failing):
+                self.log.reset_mock()
+
                 def pack(root, actual_script, log, flag, name, yes):
                     self.assertEqual((root, actual_script, flag, yes), (self.beta, script, "-Backup", "-Yes"))
                     self.assertTrue(name.startswith("pre-migration-"))
                     stage = target_local / name
-                    self.assertEqual({p.name for p in stage.iterdir()}, {"auth.sql.gz", "characters.sql.gz"})
-                    for dump in stage.iterdir():
-                        self.assertEqual(dump.read_bytes(), (source / dump.name).read_bytes())
+                    self.assertEqual({p.relative_to(stage) for p in stage.rglob("*")},
+                                     set(expected_files) | {relative_config.parent, Path("server")})
+                    for file in expected_files:
+                        self.assertEqual((stage / file).read_bytes(), original[file])
+                    messages = "\n".join(call.args[0] for call in log.call_args_list)
+                    self.assertIn("Migrando auth + characters + zz-9-local.conf", messages)
+                    self.assertIn("Playerbot, demais arquivos de server, version.json e manifesto excluídos", messages)
                     self.assertNotIn(stage, [e.source_path for e in restore.scan_backups(config, log)])
                     if failing:
                         raise RuntimeError("falha do script")
@@ -306,8 +323,77 @@ class RestoreTests(ProfilesTestCase):
                     run_backup.assert_not_called()
                     copytree.assert_not_called()
                 self.assertEqual(list(target_local.iterdir()), [])
-                self.assertTrue((source / "playerbot.sql.gz").is_file())
-                self.assertTrue((source / MANIFEST).is_file())
+                self.assertEqual({p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()},
+                                 original)
+
+    def test_cross_without_local_config_stages_only_dumps(self):
+        script = self.pack_script(self.core, "restore-backup.ps1")
+        source = self.backup_folder(self.beta_dest)
+        (source / LOCAL_CONFIG).unlink()
+        write_manifest(source, BETA)
+        target_config = self.core / LOCAL_CONFIG
+        target_config.parent.mkdir(parents=True)
+        target_config.write_text("target config", encoding="utf-8")
+        entry = self.entry_for(source)
+        self.assertFalse(entry.contains_local_config)
+        self.assertEqual(entry.source_pack, BETA)
+
+        def pack(root, actual_script, log, flag, name, yes):
+            self.assertEqual((root, actual_script, flag, yes), (self.core, script, "-Backup", "-Yes"))
+            stage = root / "backups" / name
+            self.assertEqual({p.name for p in stage.iterdir()}, {"auth.sql.gz", "characters.sql.gz"})
+            self.assertTrue(any("zz-9-local.conf do destino permanecerá inalterado" in call.args[0]
+                                for call in log.call_args_list))
+
+        with patch.object(restore, "run_pack_script", side_effect=pack) as run:
+            restore.run_migration(self.config, entry, self.log)
+            run.assert_called_once()
+        self.assertEqual(list((self.core / "backups").iterdir()), [])
+        self.assertEqual(target_config.read_text(encoding="utf-8"), "target config")
+
+    def test_cross_rejects_directory_in_place_of_config(self):
+        self.pack_script(self.core, "restore-backup.ps1")
+        source = self.backup_folder(self.beta_dest)
+        config_file = source / LOCAL_CONFIG
+        config_file.unlink()
+        config_file.mkdir()
+        with patch.object(restore, "run_pack_script") as run:
+            with self.assertRaisesRegex(ValueError, "não é um arquivo regular"):
+                restore.run_migration(self.config, self.entry_for(source), self.log)
+            run.assert_not_called()
+        self.assertEqual(list((self.core / "backups").iterdir()), [])
+
+    def test_cross_rejects_file_symlink_and_parent_junction_without_following_them(self):
+        self.pack_script(self.core, "restore-backup.ps1")
+        source = self.backup_folder(self.beta_dest)
+        # Manifesto presente também precisa validar sem consultar um caminho redirecionado.
+        write_manifest(source, BETA)
+        config_file = source / LOCAL_CONFIG
+        original_lstat = Path.lstat
+        for link, info in ((config_file, SimpleNamespace(st_mode=stat.S_IFLNK)),
+                           (config_file.parent, SimpleNamespace(st_mode=stat.S_IFDIR,
+                                                               st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT))):
+            with self.subTest(link=link):
+                # Simula os metadados do Windows sem exigir permissão para criar symlinks.
+                def lstat(path):
+                    if path == link:
+                        return info
+                    self.assertNotIn(link, path.parents)
+                    return original_lstat(path)
+
+                with (patch.object(Path, "lstat", lstat), patch.object(Path, "stat", autospec=True,
+                      side_effect=Path.stat) as path_stat, patch.object(restore, "run_pack_script") as run,
+                      patch.object(restore.shutil, "copy2", wraps=shutil.copy2) as copy):
+                    entry = self.entry_for(source)
+                    self.assertFalse(entry.contains_local_config)
+                    with self.assertRaisesRegex(ValueError, "zz-9-local.conf|Caminho inválido"):
+                        restore.run_migration(self.config, entry, self.log)
+                    run.assert_not_called()
+                    self.assertEqual([call.args[0].name for call in copy.call_args_list],
+                                     ["auth.sql.gz", "characters.sql.gz"])
+                    self.assertFalse(any(call.args[0] == link or link in call.args[0].parents
+                                         for call in path_stat.call_args_list if call.kwargs.get("follow_symlinks", True)))
+                self.assertEqual(list((self.core / "backups").iterdir()), [])
 
     def test_unknown_origin_still_requires_both_dumps(self):
         self.pack_script(self.core, "restore-backup.ps1")
@@ -339,6 +425,8 @@ class RestoreUiTests(ProfilesTestCase):
             self.assertIn(str(remote), details)
             self.assertIn("Destino: TortoiseBots beta", details)
             self.assertIn("playerbot do destino ficará intacta", details)
+            self.assertIn("Se existir no backup, o zz-9-local.conf substituirá o arquivo do destino", details)
+            self.assertIn("demais arquivos do servidor e version.json", details)
             gui._start.call_args.args[2](self.log)
             migrate.assert_called_once_with(config, entry, self.log)
             full.assert_not_called()

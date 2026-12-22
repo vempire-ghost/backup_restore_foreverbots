@@ -8,7 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .backup import backup_folders, is_backup_folder, require_script
-from .backup_info import STAGING_PREFIXES, available_databases, is_link, is_plain_file, manifest_pack
+from .backup_info import (LOCAL_CONFIG, STAGING_PREFIXES, available_databases, find_local_config,
+                          has_local_config, is_link, is_plain_file, manifest_pack)
 from .config import PACK_LABELS, Config, path_from_setting, validate_profile_paths
 from .process import Log, run_pack_script
 
@@ -23,6 +24,7 @@ class BackupEntry:
     databases: tuple[str, ...]
     local_path: Path | None = None
     remote_path: Path | None = None
+    contains_local_config: bool = False
 
     @property
     def source_path(self) -> Path:
@@ -86,7 +88,8 @@ def _describe(path: Path, pack: str, local: bool, log: Log) -> BackupEntry:
         source_pack = None
         log(f"Aviso: origem desconhecida para {path}: {exc}. Restauração completa bloqueada.")
     return BackupEntry(backup_date(path), pack, source_pack, databases,
-                       local_path=path if local else None, remote_path=None if local else path)
+                       local_path=path if local else None, remote_path=None if local else path,
+                       contains_local_config=has_local_config(path))
 
 
 def scan_backups(config: Config, log: Log) -> list[BackupEntry]:
@@ -105,7 +108,7 @@ def scan_backups(config: Config, log: Log) -> list[BackupEntry]:
                         continue
                     entry = _describe(path, pack, local, log)
                     if entry.source_pack is not None:
-                        key = (entry.name, entry.source_pack, entry.databases)
+                        key = (entry.name, entry.source_pack, entry.databases, entry.contains_local_config)
                         if local:
                             local_indices[key] = len(entries)
                         elif key in local_indices:
@@ -192,12 +195,20 @@ def run_migration(config: Config, entry: BackupEntry, log: Log) -> None:
     root, script = _target(config)
     local = root / "backups"
     local.mkdir(parents=True, exist_ok=True)
-    log(f"Migrando auth + characters de {source.source_path} para {PACK_LABELS[config.active_profile]} ({root}). "
-        "Playerbot, arquivos do servidor, configurações, versão e manifesto excluídos da cópia.")
     with TemporaryDirectory(prefix="pre-migration-", dir=local) as staging:
         for db in MIGRATION_DATABASES:
             dump = source.source_path / f"{db}.sql.gz"
             if not is_plain_file(dump):
                 raise ValueError(f"Dump ausente ou inválido: {dump}")
             shutil.copy2(dump, Path(staging) / dump.name)
+        local_config = find_local_config(source.source_path)
+        content = "auth + characters" if local_config is None else f"auth + characters + {LOCAL_CONFIG.name}"
+        log(f"Migrando {content} de {source.source_path} para {PACK_LABELS[config.active_profile]} ({root}). "
+            "Playerbot, demais arquivos de server, version.json e manifesto excluídos da cópia.")
+        if local_config is None:
+            log(f"{LOCAL_CONFIG.name} ausente na origem; o {LOCAL_CONFIG.name} do destino permanecerá inalterado.")
+        else:
+            staged_config = Path(staging) / LOCAL_CONFIG
+            staged_config.parent.mkdir(parents=True)
+            shutil.copy2(local_config, staged_config)
         run_pack_script(root, script, log, "-Backup", Path(staging).name, "-Yes")
