@@ -208,7 +208,7 @@ password=" secret\\\"'#;\n\r\t\b "
 class BackupUiTests(unittest.TestCase):
     def setUp(self):
         self.gui = Mock()
-        self.config = Config()
+        self.config = Config(active_profile="forevercore")
         self.gui._apply_settings.return_value = self.config
         self.root = Path("pack")
         self.enterContext(patch.object(ui, "validate_backup_paths", return_value=(self.root, None, None)))

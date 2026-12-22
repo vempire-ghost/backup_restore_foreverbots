@@ -9,11 +9,11 @@ from tkinter import StringVar, TclError, filedialog, messagebox, simpledialog, t
 
 import customtkinter as ctk
 
-from .backup import path_from_setting, require_script, run_backup, validate_backup_paths
-from .config import Config, default_config, load_config, save_config
+from .backup import require_script, run_backup, validate_backup_paths
+from .config import PACK_LABELS, Config, default_config, load_config, path_from_setting, save_config, validate_profile_paths
 from .mysql import HOST, mysql_is_active, read_mysql_port, shutdown_mysql
 from .process import Log
-from .restore import BackupEntry, run_restore, scan_backups
+from .restore import BackupEntry, run_migration, run_restore, scan_backups
 
 
 def _confirm_mysql_shutdown(parent, port: int, details: str) -> bool:
@@ -81,9 +81,10 @@ class BackupApp(ctk.CTk):
             load_error = str(exc)
             self.config = default_config()
 
-        self.root_var = StringVar(value=self.config.forever_root)
-        self.dest_var = StringVar(value=self.config.backup_dest)
-        self.keep_var = StringVar(value=str(self.config.keep_count))
+        self.profile_var = StringVar(value=PACK_LABELS[self.config.active_profile])
+        self.root_var = StringVar(value=self.config.active.root)
+        self.dest_var = StringVar(value=self.config.active.backup_dest)
+        self.keep_var = StringVar(value=str(self.config.active.keep_count))
         self.status_var = StringVar(value="Pronto.")
         self._build()
         self._restore_window_position()
@@ -91,7 +92,7 @@ class BackupApp(ctk.CTk):
         if load_error is not None:
             self._log(f"Não foi possível ler config.json; usando valores padrão: {load_error}")
         self.after(50, self._drain_events)
-        if self.config.forever_root or self.config.backup_dest:
+        if any(self.config.profile(pack).root or self.config.profile(pack).backup_dest for pack in PACK_LABELS):
             self._refresh()
 
     def _restore_window_position(self) -> None:
@@ -125,12 +126,17 @@ class BackupApp(ctk.CTk):
         title_row.grid(row=0, column=0, columnspan=3, sticky="ew", padx=14, pady=(10, 5))
         ctk.CTkLabel(title_row, text="ForeverBots Backup", font=ctk.CTkFont(size=24, weight="bold")).pack(side="left")
         self._button(title_row, "Verificar / parar MySQL", self._check_mysql, width=165).pack(side="right")
-        self._path_row(header, 1, "Pasta ForeverBots", self.root_var)
-        self._path_row(header, 2, "Destino (OneDrive)", self.dest_var)
+        ctk.CTkLabel(header, text="Perfil ativo").grid(row=1, column=0, sticky="w", padx=14, pady=3)
+        selector = ctk.CTkOptionMenu(header, values=list(PACK_LABELS.values()), variable=self.profile_var,
+                                     command=self._switch_profile, width=190)
+        selector.grid(row=1, column=1, sticky="w", pady=3)
+        self.controls.append(selector)
+        self._path_row(header, 2, "Pasta da instalação", self.root_var)
+        self._path_row(header, 3, "Destino (OneDrive)", self.dest_var)
         self.validation = ctk.CTkLabel(header, text="", anchor="w", justify="left", wraplength=500)
-        self.validation.grid(row=3, column=0, columnspan=2, sticky="ew", padx=14, pady=(2, 8))
+        self.validation.grid(row=4, column=0, columnspan=2, sticky="ew", padx=14, pady=(2, 8))
         self._button(header, "Salvar", lambda: self._apply_settings(announce=True), width=105).grid(
-            row=3, column=2, sticky="e", padx=(0, 14), pady=(2, 8))
+            row=4, column=2, sticky="e", padx=(0, 14), pady=(2, 8))
 
         tabs = ctk.CTkTabview(self)
         tabs.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 7))
@@ -205,9 +211,10 @@ class BackupApp(ctk.CTk):
                   foreground=[("selected", "#ffffff")])
         style.configure("Backup.Treeview.Heading", background="#333943", foreground="#f0f2f5", relief="flat")
         style.map("Backup.Treeview.Heading", background=[("active", "#404958")])
-        self.tree = ttk.Treeview(frame, style="Backup.Treeview", columns=("name", "date", "origin"),
+        self.tree = ttk.Treeview(frame, style="Backup.Treeview", columns=("name", "pack", "date", "origin", "dumps"),
                                  show="headings", selectmode="browse", height=5)
-        for column, heading, width in (("name", "Nome", 360), ("date", "Data", 154), ("origin", "Origem", 90)):
+        for column, heading, width in (("name", "Nome", 205), ("pack", "Família", 114), ("date", "Data", 124),
+                                       ("origin", "Origem", 68), ("dumps", "Bases presentes", 157)):
             self.tree.heading(column, text=heading, anchor="w")
             self.tree.column(column, width=width, minwidth=width // 2, stretch=column == "name")
         self.tree.grid(row=0, column=0, sticky="nsew")
@@ -226,17 +233,32 @@ class BackupApp(ctk.CTk):
 
     def _validate_root(self) -> None:
         try:
-            root = path_from_setting(self.root_var.get().strip(), "ForeverBots")
+            root = path_from_setting(self.root_var.get(), f"da instalação {PACK_LABELS[self.config.active_profile]}")
             require_script(root, "Backup-Now.ps1")
             if not (root / "mysql" / "bin" / "mysqldump.exe").is_file():
                 result, color = "Aviso: mysqldump.exe não encontrado em mysql\\bin.", "#f5c16c"
             else:
-                result, color = "Pasta ForeverBots validada.", "#91d6ac"
+                result, color = "Pasta da instalação validada.", "#91d6ac"
         except (OSError, ValueError, RuntimeError) as exc:
             result, color = str(exc), "#f5c16c"
         self.validation.configure(text=result, text_color=color)
 
-    def _apply_settings(self, *, announce: bool = False) -> Config | None:
+    def _switch_profile(self, label: str) -> None:
+        previous = self.config.active_profile
+        pack = next(pack for pack, name in PACK_LABELS.items() if name == label)
+        if pack == previous:
+            return
+        if self._apply_settings(active_profile=pack) is None:
+            self.profile_var.set(PACK_LABELS[previous])
+            return
+        self.root_var.set(self.config.active.root)
+        self.dest_var.set(self.config.active.backup_dest)
+        self.keep_var.set(str(self.config.active.keep_count))
+        self._validate_root()
+        self._log(f"Perfil ativo: {label}.")
+        self._refresh()
+
+    def _apply_settings(self, *, announce: bool = False, active_profile: str | None = None) -> Config | None:
         if self.busy:
             return None
         try:
@@ -245,16 +267,22 @@ class BackupApp(ctk.CTk):
             self._error("A retenção deve ser um número inteiro maior que zero.")
             return None
         try:
-            config = replace(self.config, forever_root=self.root_var.get().strip(),
-                             backup_dest=self.dest_var.get().strip(), keep_count=keep_count)
+            config = self.config.with_active_settings(self.root_var.get().strip(), self.dest_var.get().strip(), keep_count)
+            if active_profile is not None:
+                config = replace(config, active_profile=active_profile)
             if announce or config != self.config:
                 save_config(config)
+            else:
+                validate_profile_paths(config)
         except (OSError, ValueError) as exc:
             self._error(f"Não foi possível salvar a configuração: {exc}")
             return None
-        paths_changed = (config.forever_root, config.backup_dest) != (self.config.forever_root, self.config.backup_dest)
+        paths_changed = (config.active_profile != self.config.active_profile
+                         or (config.active.root, config.active.backup_dest) !=
+                         (self.config.active.root, self.config.active.backup_dest))
         self.config = config
-        self._validate_root()
+        if active_profile is None:
+            self._validate_root()
         if announce:
             self._log("Configuração salva.")
             self.status_var.set("Configuração salva.")
@@ -267,13 +295,19 @@ class BackupApp(ctk.CTk):
         self.tree.delete(*self.tree.get_children())
         self.entries.clear()
         for entry in entries:
-            item = self.tree.insert("", "end", values=(entry.name, entry.date.strftime("%d/%m/%Y %H:%M:%S"), entry.origin))
+            item = self.tree.insert("", "end", values=(entry.name, entry.source_label,
+                                    entry.date.strftime("%d/%m/%Y %H:%M:%S"), entry.origin,
+                                    ", ".join(entry.databases) or "—"))
             self.entries[item] = entry
         self._update_restore_button()
 
     def _update_restore_button(self) -> None:
-        enabled = not self.busy and bool(self.tree.selection())
-        self.restore_button.configure(state="normal" if enabled else "disabled")
+        selection = self.tree.selection()
+        entry = self.entries.get(selection[0]) if selection else None
+        full = entry is not None and entry.source_pack == self.config.active_profile
+        enabled = not self.busy and entry is not None and (full or entry.can_migrate)
+        text = "Restaurar completo" if full else "Migrar auth + characters" if entry else "Selecione um backup"
+        self.restore_button.configure(text=text, state="normal" if enabled else "disabled")
 
     def _check_mysql(self) -> None:
         if self.busy:
@@ -366,22 +400,36 @@ class BackupApp(ctk.CTk):
         if config is None or not selection:
             return
         entry = self.entries[selection[0]]
+        full = entry.source_pack == config.active_profile
+        if not full and not entry.can_migrate:
+            self._error("A migração exige auth.sql.gz e characters.sql.gz.")
+            return
+        if full:
+            action = "Restaurar completo"
+            details = ("As bases presentes no backup serão sobrescritas, incluindo playerbot se presente. "
+                       "Arquivos do servidor, configurações e version.json também serão restaurados se presentes.")
+        else:
+            action = "Migrar auth + characters"
+            details = ("Esta migração sobrescreverá as contas e os personagens do perfil de destino. "
+                       "A base playerbot do destino ficará intacta. Arquivos do servidor, configurações e versão "
+                       "da origem serão ignorados.")
+            if entry.source_pack is None:
+                details += "\n\nA família da origem é desconhecida; somente a migração restrita está disponível."
         if not messagebox.askyesno(
-            "Confirmar restauração",
-            f"Restaurar {entry.name} ({entry.origin})?\n\n"
-            "Isso substituirá as contas, os personagens e os bots atuais. "
-            "O pack também pode restaurar arquivos do servidor e configurações. "
-            "Se o backup incluir zz-9-local.conf, as configurações locais do worldserver "
-            "serão restauradas depois das bases.",
+            action,
+            f"Origem: {entry.source_label} ({entry.origin})\n{entry.source_path}\n\n"
+            f"Destino: {PACK_LABELS[config.active_profile]}\n{config.active.root}\n\n{details}",
             parent=self, icon="warning", default="no",
         ):
             return
 
         def work(log: Log) -> list[BackupEntry]:
-            run_restore(config, entry.name, log)
+            operation = run_restore if full else run_migration
+            operation(config, entry, log)
             return scan_backups(config, log)
 
-        self._start("Restauração em execução…", "Restauração concluída.", work)
+        task = "Restauração" if full else "Migração"
+        self._start(f"{task} em execução…", f"{task} concluída.", work)
 
     def _start(self, status: str, success: str, action: Callable[[Log], list[BackupEntry] | None]) -> None:
         self._set_busy(True)
