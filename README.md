@@ -1,5 +1,50 @@
 # ForeverBots Backup
 
+[English](#english) | [Português](#português)
+
+## English
+
+A Windows interface for creating backups, restoring data, and migrating accounts and characters using installed ForeverCore and TortoiseBots beta packs. Requires Python 3.11+, the pack's MySQL, Windows PowerShell, and Robocopy.
+
+From the repository root, run:
+
+```powershell
+python -m pip install -r requirements.txt
+python -m app
+```
+
+You can also start it with `python app/main.py`.
+
+In the header, choose **ForeverCore** or **TortoiseBots beta** under **Active profile**. For each profile, select the **Installation folder**, which contains `repack` and `mysql`, and the **Destination (OneDrive)**. Use separate destination folders (for example, `backup_forever` and `backup_tortoisebots` as sibling folders); do not use the same folder or nest one inside the other. You only need to set the destination for the profile you want to back up. **Browse…** saves automatically; for manual edits or retention, use **Save** or press Enter. When switching profiles, the app saves valid changes to the previous profile, loads the new paths, and refreshes the list.
+
+`config.json` is stored in the repository root, or next to the `.exe` when packaged. It stores `active_profile`, `profiles.forevercore` and `profiles.tortoisebots` (each with `root`, `backup_dest`, and `keep_count`), the language (`language`: `pt` or `en`), and window position (`window_x`/`window_y`). On first launch, the app starts in Portuguese if the system language is Portuguese; otherwise, it starts in English. You can change the language from the selector, and the choice is saved. Legacy configuration is loaded as ForeverCore and converted to the new format when saved, without moving backups. If possible, the app suggests a beta destination next to the Core destination and fills in the known beta installation path if it exists.
+
+- **Check / stop MySQL:** checks the port from the selected installation's `config\my.ini`, even without a OneDrive destination. If the port is free or its owner cannot be verified, it only reports the result. If the owner is identified, the app shows the profile and folder and asks for confirmation before stopping **that profile's entire pack**, even if it is not the active profile. The default choice is **No**. This action never starts a backup.
+- **Backup:** the pack script creates the account, character, and bot dumps. The app writes `backup-info.json` with the format version, pack family, available dumps, whether local configuration is present, and (when available) build information from `version.json`. Robocopy copies the manifest with the backup. The GUI keeps up to N `pre-manual-*` folders (5 by default) at the profile's destination. Local retention remains the pack's responsibility. OneDrive synchronization is handled by the OneDrive client.
+  - The GUI checks only the active profile's port (3307 by default). It reads listening PIDs on Windows (IPv4 and IPv6), compares each executable path with `mysql\bin\mysqld.exe` under the configured roots, and verifies the protocol at `127.0.0.1` without authenticating. Inaccessible paths, mixed owners, unrecognized services, or query failures block the backup. Check the configured roots and free the port through the pack or service before trying again.
+  - **Port is free:** `Backup-Now.ps1` starts the destination's MySQL. **MySQL belongs to the active profile:** the script reuses it with `--single-transaction` without stopping the game. **MySQL belongs to the other profile:** the confirmation identifies the source and destination; declining or closing cancels the backup. If accepted, the backup starts only after the owner's pack stops successfully and the port is free. A MySQL instance from another pack on a different port does not need to be stopped.
+- **Stopping a pack:** for both actions, the GUI revalidates the owner and PIDs. It calls the source pack's `Stop-WoWForever.ps1` only if all detected `worldserver` and `bnetserver` processes belong to that folder and the source `my.ini` points `mysqladmin` to the confirmed local endpoint. The script tries to save characters before stopping the game and may also stop BotChat. **If it times out, the script may force-stop processes, potentially losing the last few minutes of gameplay.** The GUI confirms that the port is free using the TCP table; if that fails, it tells you to check the pack manually. It does not ask for a password or try another `mysqladmin shutdown`. Because the script lists processes globally, do not start another pack or change the configuration while stopping is in progress.
+- **Restore:** the list shows the family, source, available dumps, and whether the backup includes `zz-9-local.conf`. A local copy and a OneDrive copy appear as one row with source **Both** when they have the same profile, folder name, known family, available dumps, and matching presence (or absence) of `zz-9-local.conf`. Backups that do not meet these criteria appear separately as **Local** or **OneDrive**. The **active profile is the destination**, even when the backup came from the other profile.
+  - For **Both**, the app revalidates and prefers the local copy. If the local folder has been removed since the list was refreshed, the app uses the OneDrive copy only if it still passes path, family, and dump validation. If the local copy exists but fails validation, restore is stopped.
+  - **Full restore** is available only for the same family. The pack restores databases present in the backup, including `playerbot`, as well as server files and `version.json` when present. For a remote source, the app creates a complete temporary copy of the selected backup.
+  - **Migrate auth + characters** is the only operation available for a different or unknown source family. It requires both dumps and overwrites accounts and characters at the destination. The temporary folder contains only `auth.sql.gz`, `characters.sql.gz`, and, if present, `server\worldserver.conf.d\zz-9-local.conf`. The pack replaces that file at the destination after restoring the databases; if it is absent from the source, the destination configuration remains unchanged. Links, junctions, and special objects in the configuration path abort migration before the pack is called. No other dump (including `playerbot`), server file, `version.json`, or manifest is copied. The temporary folder is cleaned up even if migration fails, and the source backup is preserved.
+  - For backups without a manifest, the family is inferred from the local folder or the exclusively configured destination. Keep legacy backups in the folder for the family that created them. An invalid manifest or one that conflicts with its location makes the source family unknown and prevents full restore. `version.json` does not identify the family.
+- **Local configuration:** if present, `zz-9-local.conf` is saved in the manual backup under `server\worldserver.conf.d\zz-9-local.conf`; during a full restore, the pack restores it after the databases.
+
+To inspect the UI without changing databases, open **Restore**, switch the active profile, select a backup, and read the confirmation; choose **No**. An actual restore overwrites data and has no automatic rollback.
+
+## Build the executable (.exe)
+
+With Python 3.11 or later in the 3.x series installed, open PowerShell in the repository root and run:
+
+```powershell
+.\Build-App.ps1
+```
+
+The script installs dependencies in the `.venv` virtual environment and creates `dist\ForeverBotsBackup.exe`. On first launch, saving the configuration creates `config.json` next to the executable.
+
+## Português
+
 Interface para Windows que usa os packs ForeverCore e TortoiseBots beta instalados para fazer backups, restaurações e migração de contas e personagens. Requer Python 3.11+, o MySQL do pack, Windows PowerShell e Robocopy.
 
 Na raiz deste repositório, execute:
