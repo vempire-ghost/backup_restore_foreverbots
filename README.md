@@ -41,7 +41,7 @@ With Python 3.11 or later in the 3.x series installed, open PowerShell in the re
 .\Build-App.ps1
 ```
 
-The script installs dependencies in the `.venv` virtual environment and creates `dist\ForeverBotsBackup.exe`. On first launch, saving the configuration creates `config.json` next to the executable.
+The script installs dependencies in the `.venv` virtual environment and creates `dist\ForeverBotsBackup.exe` using the project's `ForeverB.ico` icon. On first launch, saving the configuration creates `config.json` next to the executable.
 
 ## Português
 
@@ -82,4 +82,4 @@ Com o Python 3.11 ou mais recente da série 3 instalado, abra o PowerShell na ra
 .\Build-App.ps1
 ```
 
-O script instala as dependências no ambiente virtual `.venv` e gera `dist\ForeverBotsBackup.exe`. Na primeira execução, ao salvar a configuração, o app cria `config.json` ao lado do executável.
+O script instala as dependências no ambiente virtual `.venv` e gera `dist\ForeverBotsBackup.exe` usando o ícone `ForeverB.ico` do projeto. Na primeira execução, ao salvar a configuração, o app cria `config.json` ao lado do executável.

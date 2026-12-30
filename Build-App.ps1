@@ -57,7 +57,7 @@ Write-Host 'Empacotando o ForeverBots Backup...'
 Invoke-BuildPython -Step 'empacotar o aplicativo com o PyInstaller' -Arguments @(
     '-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--onefile',
     '--collect-all', 'customtkinter', '--name', 'ForeverBotsBackup',
-    '--specpath', 'build', 'app\main.py'
+    '--icon', (Join-Path $PSScriptRoot 'ForeverB.ico'), '--specpath', 'build', 'app\main.py'
 )
 
 $exePath = Join-Path $PSScriptRoot 'dist\ForeverBotsBackup.exe'
