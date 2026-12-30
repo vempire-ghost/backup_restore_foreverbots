@@ -483,6 +483,7 @@ class ManualMySqlUiTests(ActionFixture):
         self.gui = Mock(busy=False, events=Queue(), controls=[self.button], config=self.config)
         self.gui.root_var.get.return_value = str(self.root)
         self.gui.dest_var.get.return_value = ""
+        self.enterContext(patch.object(ui.messagebox, "showerror"))
         for method in ("_check_mysql", "_start", "_set_busy", "_drain_events", "_error"):
             setattr(self.gui, method, partial(getattr(ui.BackupApp, method), self.gui))
         self.thread = self.enterContext(patch.object(ui, "Thread"))

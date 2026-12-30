@@ -11,7 +11,7 @@ import customtkinter as ctk
 
 from .backup import require_script, run_backup, validate_backup_paths
 from .backup_info import LOCAL_CONFIG
-from .config import PACK_LABELS, Config, default_config, load_config, path_from_setting, save_config, validate_profile_paths
+from .config import BETA, PACK_LABELS, Config, default_config, load_config, path_from_setting, save_config, validate_profile_paths
 from .mysql import HOST, MysqlIdentity, identify_mysql, read_mysql_port, stop_mysql_pack
 from .process import Log
 from .restore import BackupEntry, run_migration, run_restore, scan_backups
@@ -232,11 +232,21 @@ class BackupApp(ctk.CTk):
         start = current if current.is_absolute() and current.is_dir() else Path.home()
         selected = filedialog.askdirectory(parent=self, title=title, initialdir=str(start))
         if selected:
-            variable.set(str(Path(selected)))
+            selected_path = Path(selected)
+            if variable is self.root_var:
+                try:
+                    require_script(selected_path, "Backup-Now.ps1")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._error(f"Selecione a pasta do {self._root_label()}.\n\n{exc}")
+                    self._validate_root()
+                    return
+            variable.set(str(selected_path))
             self._apply_settings(announce=True)
 
     def _validate_root(self) -> None:
         try:
+            if not self.root_var.get().strip():
+                raise ValueError(f"Selecione a pasta do {self._root_label()}.")
             root = path_from_setting(self.root_var.get(), f"da instalação {PACK_LABELS[self.config.active_profile]}")
             require_script(root, "Backup-Now.ps1")
             if not (root / "mysql" / "bin" / "mysqldump.exe").is_file():
@@ -246,6 +256,9 @@ class BackupApp(ctk.CTk):
         except (OSError, ValueError, RuntimeError) as exc:
             result, color = str(exc), "#f5c16c"
         self.validation.configure(text=result, text_color=color)
+
+    def _root_label(self) -> str:
+        return "TortoiseBots beta" if self.config.active_profile == BETA else "ForeverBots"
 
     def _switch_profile(self, label: str) -> None:
         previous = self.config.active_profile
@@ -271,6 +284,13 @@ class BackupApp(ctk.CTk):
             self._error("A retenção deve ser um número inteiro maior que zero.")
             return None
         try:
+            root_setting = self.root_var.get().strip()
+            if root_setting:
+                root = path_from_setting(root_setting, f"da instalação {PACK_LABELS[self.config.active_profile]}")
+                try:
+                    require_script(root, "Backup-Now.ps1")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise ValueError(f"Selecione a pasta do {self._root_label()}.\n\n{exc}") from exc
             config = self.config.with_active_settings(self.root_var.get().strip(), self.dest_var.get().strip(), keep_count)
             if active_profile is not None:
                 config = replace(config, active_profile=active_profile)
@@ -492,6 +512,7 @@ class BackupApp(ctk.CTk):
     def _error(self, message: str) -> None:
         self._log(f"Erro: {message}")
         self.status_var.set("Erro. Consulte o log de atividades.")
+        messagebox.showerror("Erro", message, parent=self)
 
     def _close(self) -> None:
         if self.busy:
