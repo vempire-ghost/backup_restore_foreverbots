@@ -1,4 +1,5 @@
 import json
+import locale
 import os
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -8,6 +9,14 @@ from tempfile import NamedTemporaryFile
 CORE = "forevercore"
 BETA = "tortoisebots"
 PACK_LABELS = {CORE: "ForeverCore", BETA: "TortoiseBots beta"}
+
+
+def system_language() -> str:
+    try:
+        system_locale = locale.getlocale()[0] or ""
+    except (TypeError, ValueError):
+        system_locale = ""
+    return "pt" if system_locale.casefold().startswith("pt") else "en"
 
 
 def app_dir() -> Path:
@@ -36,6 +45,7 @@ class Config:
     tortoisebots: Profile = Profile()
     window_x: int | None = None
     window_y: int | None = None
+    language: str = "pt"
 
     def __post_init__(self) -> None:
         if self.active_profile not in tuple(PACK_LABELS):
@@ -44,6 +54,8 @@ class Config:
             value = getattr(self, name)
             if value is not None and type(value) is not int:
                 raise ValueError(f"{name} deve ser um número inteiro.")
+        if self.language not in {"pt", "en"}:
+            raise ValueError("Idioma inválido no config.json.")
 
     @property
     def active(self) -> Profile:
@@ -116,7 +128,8 @@ def default_config() -> Config:
     if dest is None:
         dest = next((folder / "backup_forever" for folder in candidates if folder.is_dir()), None)
     core = Profile(str(root) if root is not None else "", str(dest) if dest is not None else "")
-    return Config(forevercore=core, tortoisebots=_beta_defaults(core.backup_dest))
+    return Config(forevercore=core, tortoisebots=_beta_defaults(core.backup_dest),
+                  language=system_language())
 
 
 def _read_profile(data: object) -> Profile:
@@ -136,14 +149,16 @@ def load_config(path: Path | None = None) -> Config:
     if not isinstance(data, dict):
         raise ValueError("config.json deve conter um objeto JSON.")
     position = {key: data.get(key) for key in ("window_x", "window_y")}
+    language = data.get("language", system_language())
     if "profiles" not in data:
         core = Profile(data.get("forever_root", ""), data.get("backup_dest", ""), data.get("keep_count", 5))
-        return Config(forevercore=core, tortoisebots=_beta_defaults(core.backup_dest), **position)
+        return Config(forevercore=core, tortoisebots=_beta_defaults(core.backup_dest),
+                      language=language, **position)
     profiles = data["profiles"]
     if not isinstance(profiles, dict):
         raise ValueError("profiles deve conter um objeto JSON.")
     return Config(data.get("active_profile", CORE), _read_profile(profiles.get(CORE, {})),
-                  _read_profile(profiles.get(BETA, {})), **position)
+                  _read_profile(profiles.get(BETA, {})), language=language, **position)
 
 
 def save_config(config: Config, path: Path | None = None) -> None:
@@ -158,6 +173,7 @@ def save_config(config: Config, path: Path | None = None) -> None:
                     "profiles": {pack: asdict(config.profile(pack)) for pack in PACK_LABELS}}
             data.update({key: getattr(config, key) for key in ("window_x", "window_y")
                          if getattr(config, key) is not None})
+            data["language"] = config.language
             json.dump(data, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
         temp_path.replace(path)

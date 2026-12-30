@@ -66,7 +66,7 @@ class ConfigTests(ProfilesTestCase):
 
     def test_active_beta_can_save_without_configuring_core(self):
         path = self.base / "config.json"
-        config = replace(self.config, active_profile=BETA, forevercore=Profile())
+        config = replace(self.config, active_profile=BETA, forevercore=Profile(), language="en")
         save_config(config, path)
         self.assertEqual(load_config(path), config)
         self.assertEqual(load_config(path).active, self.config.tortoisebots)
@@ -412,6 +412,8 @@ class RestoreUiTests(ProfilesTestCase):
         entry = self.entry_for(local)
         config = replace(self.config, active_profile=BETA)
         gui = Mock(config=config, busy=False, entries={"item": entry})
+        gui._t.side_effect = lambda portuguese, english: portuguese
+        gui._pack_label.side_effect = lambda pack: ui.PACK_LABELS[pack]
         gui.tree.selection.return_value = ("item",)
         gui._apply_settings.return_value = config
         ui.BackupApp._update_restore_button(gui)

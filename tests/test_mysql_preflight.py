@@ -361,6 +361,8 @@ class BackupUiTests(ActionFixture):
         super().setUp()
         self.gui = Mock()
         self.gui._apply_settings.return_value = self.config
+        self.gui._t.side_effect = lambda portuguese, english: portuguese
+        self.gui._pack_label.side_effect = lambda pack: ui.PACK_LABELS[pack]
         self.enterContext(patch.object(ui, "validate_backup_paths", return_value=(self.root, None, None)))
         self.log = Mock()
 
@@ -481,6 +483,8 @@ class ManualMySqlUiTests(ActionFixture):
         self.ini = self.root / "config" / "my.ini"
         self.button = Mock()
         self.gui = Mock(busy=False, events=Queue(), controls=[self.button], config=self.config)
+        self.gui._t.side_effect = lambda portuguese, english: portuguese
+        self.gui._pack_label.side_effect = lambda pack: ui.PACK_LABELS[pack]
         self.gui.root_var.get.return_value = str(self.root)
         self.gui.dest_var.get.return_value = ""
         self.enterContext(patch.object(ui.messagebox, "showerror"))
